@@ -39,8 +39,13 @@ This register tracks audited security, reliability, data-ownership, and scalabil
 8. **WSP-INT-009 / WSP-INT-010 / DLQ Replay Infrastructure — RESOLVED (Internal & Contract-Test Foundation)**
    - *Fix:* Implemented `integration_connections`, `external_id_mappings`, `provider_webhook_logs`, `event_replay_logs` (`drizzle/0002_*.sql`), raw-body HMAC-SHA256 `WebhookVerifier` (`<= 300s` replay window), `SafeIntegrationHttpClient`, typed `HttpClientCrmAdapter` & `HttpCentralCrmAdapter`, and transactional `POST /api/automations/events/:source/:id/replay`.
 
-9. **P1 — Unconfigured Live Client CRM / Central CRM API Contracts & Unverified Live GCP Secret Manager IAM**
-   - *Finding:* `@google-cloud/secret-manager` (`^8.0.0`) is now installed and wired via `GoogleSecretManagerSecretStore` + `GCP_SECRET_MANAGER_PROJECT_ALLOWLIST`, verified against mocked gRPC clients. However, live GCP IAM connectivity (Cloud Run service account `secretmanager.secretAccessor` & ADC) is not verified in this sandbox, and confirmed external Client CRM / Central CRM REST endpoint URLs, service-JWT audience/issuer claims, and OpenAPI response schemas are not present (`blocked_pending_api_contract`). External providers without native idempotency keys also still require external-ID reconciliation before cutover.
+9. **P1 — Unimplemented S2S Contracts in External Repos & Unverified Live GCP Secret Manager IAM (`BLOCKED` External Dependencies)**
+   - *Finding (Verified via Direct External Repo Audit in `WSP-INT-024`):*
+     - **Client CRM (`f9e24ec`):** `GET /health/ready` is `VERIFIED_EXISTING`, but `POST /api/leads` and `GET /api/leads` are `VERIFIED_INCOMPLETE` (human JWT only, no S2S auth, no `Idempotency-Key` guard, hard `limit(100)`), and outbound webhooks are `NOT_IMPLEMENTED`.
+     - **Central CRM (`2e8b8fa`):** `GET /api/platform/system/health` is `VERIFIED_EXISTING`, but `GET /api/platform/tenants/:id` is `VERIFIED_INCOMPLETE` (human staff JWT + string `tnt_*` IDs), Firebase UID membership lookup is `NOT_IMPLEMENTED`, and `svc_webhook_dispatcher` is static seed data only (`NOT_IMPLEMENTED`).
+     - **DialPulse Web (`0fbf99b`):** Pure static React 19 + Vite marketing SPA with no backend server; Workspace intake endpoints are ready, while website backend dispatch and health endpoints are `NOT_IMPLEMENTED`.
+     - **GCP Secret Manager:** `@google-cloud/secret-manager` (`^8.0.0`) and `GoogleSecretManagerSecretStore` + `GCP_SECRET_MANAGER_PROJECT_ALLOWLIST` are implemented and verified with unit/mock tests, but live Cloud IAM (`secretmanager.secretAccessor` / ADC) is unconfigured in this sandbox.
+   - *Mitigation in Workspace:* Versioned contract registry (`docs/INTEGRATION-CONTRACTS.md`, `GET /api/integrations/contracts`), pre-POST `external_id_mappings` reconciliation in `HttpClientCrmAdapter`, fail-closed `UnconfiguredEcosystemAdapterError`, and honest 7-state UI (`Contract unavailable` / `Credentials missing`). Live external traffic remains explicitly `BLOCKED` until external owners ship S2S idempotent contracts and Cloud IAM is provisioned.
 
 10. **P2 — Hardcoded Role Permission Enforcement (`WSP-INT-019`) — RESOLVED**
     - *Finding:* `SettingsView.tsx` previously displayed static `orgConfig.roles` JSONB while `tenant-guard.ts` enforced hardcoded `getRolePermissions(roleKey)` defaults.
@@ -68,4 +73,8 @@ This register tracks audited security, reliability, data-ownership, and scalabil
 
 16. **P2 — Unpaginated Backend List Queries (`forms.ts`, `automations.ts`, `workspace.ts`)**
     - *Finding:* UI paginates client-side, while API endpoints still cap queries (`limit(100)` / `limit(200)`). Add server-side cursor/offset pagination for high-volume tenants.
+
+17. **P1 — Integration Contracts, Credential Rotation & Connection Lifecycle Hardening (`WSP-INT-024`) — RESOLVED (Internal Platform Foundation)**
+    - *Fix:* Implemented versioned v1.0 contract registry (`src/server/integrations/contract-registry.ts`, `docs/INTEGRATION-CONTRACTS.md`), `integration_delivery_attempts` + credential rotation/health columns (`drizzle/0007_integration_contracts_credentials_deliveries.sql`), zero-downtime dual-secret HMAC webhook overlap (`DialPulseHmacSha256Verifier`), live health probe endpoints (`POST /api/integrations/connections/:id/test`), configuration/validation endpoints (`PATCH /connections/:id`, `POST .../validate`), `DialPulseWebAdapter`, durable `provider:client_crm` consumer with `external_id_mappings` pre-POST deduplication, and 7-state Integrations Console UI. Live external provider cutover remains honestly `BLOCKED` under Item #9.
+
 

@@ -1,4 +1,6 @@
 import type {
+  ConnectionDisplayState,
+  ContractCapabilityStatus,
   DurableEventRecord,
   IntegrationConnectionRecord,
   IntegrationConnectionStatus,
@@ -139,11 +141,102 @@ export function mapProviderStatusLabel(
     case 'approved_ready':
       return { tone: 'success', label: 'Approved Ready' };
     case 'mock_adapter':
-      return { tone: 'info', label: 'Mock Adapter Boundary' };
+      return { tone: 'info', label: 'Ecosystem Boundary' };
     case 'planned_unapproved':
     default:
       return { tone: 'warning', label: 'Planned · Activation Blocked' };
   }
+}
+
+export function mapCapabilityStatusMeta(status: ContractCapabilityStatus): {
+  tone: SemanticTone;
+  label: string;
+} {
+  switch (status) {
+    case 'VERIFIED_EXISTING':
+      return { tone: 'success', label: 'Verified Existing' };
+    case 'VERIFIED_INCOMPLETE':
+      return { tone: 'warning', label: 'Verified Incomplete' };
+    case 'NOT_IMPLEMENTED':
+      return { tone: 'neutral', label: 'Not Implemented' };
+    case 'BLOCKED_PENDING_OWNER_CONTRACT':
+    default:
+      return { tone: 'error', label: 'Blocked · Owner Contract' };
+  }
+}
+
+const MISSING_SECRET_CODES = new Set([
+  'SECRET_NOT_FOUND',
+  'SECRET_STORE_UNCONFIGURED',
+  'SECRET_ENV_DISALLOWED_IN_PROD',
+  'SECRET_ACCESS_DENIED',
+  'SECRET_EMPTY',
+  'INVALID_SECRET_REFERENCE',
+]);
+
+const CONTRACT_UNAVAILABLE_CODES = new Set([
+  'CONTRACT_UNAVAILABLE',
+  'CONTRACT_VERSION_UNSUPPORTED',
+  'ENDPOINT_NOT_CONFIGURED',
+  'UNCONFIGURED_ADAPTER_CLIENT_CRM',
+  'UNCONFIGURED_ADAPTER_CENTRAL_CRM',
+]);
+
+/**
+ * Classifies a tenant integration connection into one of 7 explicit operational states:
+ *   1. Not configured
+ *   2. Credentials missing
+ *   3. Contract unavailable
+ *   4. Connection failed
+ *   5. Connected
+ *   6. Suspended
+ *   7. Revoked
+ */
+export function deriveConnectionDisplayState(
+  connection: Pick<
+    IntegrationConnectionRecord,
+    'status' | 'authStatus' | 'lastFailureCode' | 'providerId'
+  > | null,
+  provider?: Pick<ProviderCatalogEntry, 'status'> | null
+): { state: ConnectionDisplayState; label: string; tone: SemanticTone } {
+  if (!connection) {
+    return { state: 'not_configured', label: 'Not configured', tone: 'neutral' };
+  }
+  if (connection.status === 'revoked' || connection.authStatus === 'revoked') {
+    return { state: 'revoked', label: 'Revoked', tone: 'error' };
+  }
+  if (connection.status === 'disabled') {
+    return { state: 'suspended', label: 'Suspended', tone: 'neutral' };
+  }
+  if (
+    provider?.status === 'planned_unapproved' ||
+    (connection.lastFailureCode &&
+      CONTRACT_UNAVAILABLE_CODES.has(connection.lastFailureCode))
+  ) {
+    return {
+      state: 'contract_unavailable',
+      label: 'Contract unavailable',
+      tone: 'warning',
+    };
+  }
+  if (
+    connection.authStatus === 'missing_secret' ||
+    (connection.lastFailureCode &&
+      MISSING_SECRET_CODES.has(connection.lastFailureCode))
+  ) {
+    return {
+      state: 'credentials_missing',
+      label: 'Credentials missing',
+      tone: 'warning',
+    };
+  }
+  if (connection.status === 'error' || connection.authStatus === 'failed') {
+    return { state: 'connection_failed', label: 'Connection failed', tone: 'error' };
+  }
+  if (connection.status === 'active') {
+    return { state: 'connected', label: 'Connected', tone: 'success' };
+  }
+  return { state: 'not_configured', label: 'Not configured', tone: 'neutral' };
 }
 
 export function classifyConnectionActionPermissions(
@@ -381,6 +474,67 @@ export function mergeSortedDurableEvents(
   return [...outbox, ...inbox].sort(
     (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
   );
+}
+
+export interface CredentialRotationDraft {
+  secretProvider: 'gcp_secret_manager' | 'env_dev_only';
+  secretName: string;
+  secretVersion: string;
+  graceWindowMinutes: number;
+  reason: string;
+}
+
+export function validateCredentialRotationDraft(draft: CredentialRotationDraft): {
+  valid: boolean;
+  error: string | null;
+} {
+  const secretName = draft.secretName.trim();
+  if (secretName.length < 3 || secretName.length > 200) {
+    return {
+      valid: false,
+      error: 'New secret reference name must be between 3 and 200 characters.',
+    };
+  }
+  if (!/^[A-Za-z0-9_./-]+$/.test(secretName)) {
+    return {
+      valid: false,
+      error:
+        'Secret reference name may only contain letters, digits, underscore, dot, hyphen, or slash.',
+    };
+  }
+  if (
+    secretName.includes('..') ||
+    secretName.startsWith('/') ||
+    secretName.endsWith('/')
+  ) {
+    return {
+      valid: false,
+      error: 'Secret reference name cannot contain path traversal or leading/trailing slashes.',
+    };
+  }
+  if (draft.secretProvider === 'env_dev_only' && secretName.includes('/')) {
+    return {
+      valid: false,
+      error: 'env_dev_only secret names cannot contain slashes.',
+    };
+  }
+  if (!draft.secretVersion.trim()) {
+    return {
+      valid: false,
+      error: 'New secret version is required (use "latest" or a version number).',
+    };
+  }
+  if (
+    !Number.isFinite(draft.graceWindowMinutes) ||
+    draft.graceWindowMinutes < 0 ||
+    draft.graceWindowMinutes > 1440
+  ) {
+    return {
+      valid: false,
+      error: 'Rotation grace window must be between 0 and 1440 minutes.',
+    };
+  }
+  return { valid: true, error: null };
 }
 
 export function describeDateRangeWindow(

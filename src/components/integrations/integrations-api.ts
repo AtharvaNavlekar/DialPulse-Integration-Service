@@ -1,11 +1,15 @@
 import { buildConsoleQueryString } from '../../shared/integrations-console.ts';
 import type {
   ConnectionDetailsPayload,
+  ConnectionHealthTestPayload,
+  ConnectionValidationReportRecord,
   DurableEventRecord,
   EcosystemAdapterStatusSummary,
   ExternalMappingRecord,
   IntegrationAuditEntryRecord,
   IntegrationConnectionRecord,
+  IntegrationContractRegistryPayload,
+  IntegrationDeliveryAttemptRecord,
   IntegrationOverviewPayload,
   IntegrationSecretReference,
   IntegrationWorkerHealth,
@@ -21,8 +25,10 @@ export interface ProviderCatalogResponse {
   ecosystemAdapters: {
     clientCrm: EcosystemAdapterStatusSummary;
     centralCrm: EcosystemAdapterStatusSummary;
+    dialpulseWeb?: EcosystemAdapterStatusSummary;
   };
   secretManager: SecretStorageReadinessSummary;
+  contracts?: IntegrationContractRegistryPayload;
 }
 
 export interface WebhookLogsResponse {
@@ -151,6 +157,89 @@ export async function revokeConnectionApi(
       body: JSON.stringify(reason ? { reason } : {}),
     }
   );
+}
+
+export async function fetchContractsRegistry(
+  apiFetch: ApiFetchFn
+): Promise<IntegrationContractRegistryPayload> {
+  return apiFetch<IntegrationContractRegistryPayload>('/api/integrations/contracts');
+}
+
+export async function configureConnectionApi(
+  apiFetch: ApiFetchFn,
+  connectionId: number,
+  payload: {
+    connectionName?: string;
+    allowedScopes?: string[];
+    config?: Record<string, unknown>;
+    environment?: 'development' | 'staging' | 'production';
+    contractVersion?: string;
+  }
+): Promise<{ connection: IntegrationConnectionRecord }> {
+  return apiFetch<{ connection: IntegrationConnectionRecord }>(
+    `/api/integrations/connections/${connectionId}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function validateConnectionApi(
+  apiFetch: ApiFetchFn,
+  connectionId: number
+): Promise<{ validation: ConnectionValidationReportRecord }> {
+  return apiFetch<{ validation: ConnectionValidationReportRecord }>(
+    `/api/integrations/connections/${connectionId}/validate`,
+    { method: 'POST' }
+  );
+}
+
+export async function testConnectionApi(
+  apiFetch: ApiFetchFn,
+  connectionId: number
+): Promise<{ result: ConnectionHealthTestPayload }> {
+  return apiFetch<{ result: ConnectionHealthTestPayload }>(
+    `/api/integrations/connections/${connectionId}/test`,
+    { method: 'POST' }
+  );
+}
+
+export async function rotateCredentialsApi(
+  apiFetch: ApiFetchFn,
+  connectionId: number,
+  payload: {
+    newSecretRef: IntegrationSecretReference;
+    graceWindowMinutes: number;
+    reason?: string;
+  }
+): Promise<{ connection: IntegrationConnectionRecord }> {
+  return apiFetch<{ connection: IntegrationConnectionRecord }>(
+    `/api/integrations/connections/${connectionId}/rotate-credentials`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function fetchConnectionDeliveriesApi(
+  apiFetch: ApiFetchFn,
+  connectionId: number,
+  filters: { direction?: string; status?: string; limit?: number; offset?: number } = {}
+): Promise<{
+  attempts: IntegrationDeliveryAttemptRecord[];
+  total: number;
+  limit: number;
+  offset: number;
+}> {
+  const qs = buildConsoleQueryString({
+    direction: filters.direction,
+    status: filters.status,
+    limit: filters.limit ?? 25,
+    offset: filters.offset ?? 0,
+  });
+  return apiFetch(`/api/integrations/connections/${connectionId}/deliveries${qs}`);
 }
 
 export async function fetchConnectionDetails(

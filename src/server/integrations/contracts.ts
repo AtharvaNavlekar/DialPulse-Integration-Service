@@ -89,6 +89,8 @@ export interface WebhookVerificationInput {
   rawBody: Buffer | string;
   headers: Record<string, string | undefined>;
   secretRef: SecretReference;
+  previousSecretRef?: SecretReference | null;
+  previousSecretExpiresAt?: Date | string | null;
   maxReplayWindowSeconds: number;
 }
 
@@ -96,6 +98,8 @@ export interface WebhookVerificationResult {
   verified: boolean;
   providerEventId?: string;
   failureReason?: string;
+  verifiedWithPreviousSecret?: boolean;
+  matchedSecretVersion?: string;
 }
 
 export interface WebhookVerifier {

@@ -21,6 +21,11 @@ import { IntegrationOverviewPanel } from './IntegrationOverviewPanel.tsx';
 import { ProviderCatalogPanel } from './ProviderCatalogPanel.tsx';
 import { WebhookActivityPanel } from './WebhookActivityPanel.tsx';
 import {
+  deriveConnectionDisplayState,
+  mapCapabilityStatusMeta,
+  validateCredentialRotationDraft,
+} from '../../shared/integrations-console.ts';
+import {
   fetchDurableEvents,
   fetchIntegrationOverview,
   fetchWebhookLogs,
@@ -246,7 +251,7 @@ test('IntegrationOverviewPanel renders KPIs, honest blockers, and unavailable re
     })
   );
   assert.ok(okHtml.includes('Dead-Letter Queue'));
-  assert.ok(okHtml.includes('Blocked · Pending API Contract'));
+  assert.ok(okHtml.includes('Blocked · Pending S2S Contract'));
   assert.ok(okHtml.includes('Dev/Test Fallback Active'));
   assert.ok(okHtml.includes('3 queued for retry'));
   assert.ok(okHtml.includes('2m 0s'));
@@ -296,10 +301,10 @@ test('ProviderCatalogPanel blocks planned_unapproved creation and restricts non-
       onCreatePendingForProvider: noop,
     })
   );
-  assert.ok(managerHtml.includes('requires Workspace Admin settings management permission'));
+  assert.ok(managerHtml.includes('requires connection management permission'));
 });
 
-test('ConnectionsPanel and ConnectionDetailsDrawer render masked secret references and all 9 sections', () => {
+test('ConnectionsPanel and ConnectionDetailsDrawer render masked secret references and all 8 sections', () => {
   const connHtml = renderToStaticMarkup(
     React.createElement(ConnectionsPanel, {
       connections: [sampleConnection],
@@ -316,6 +321,9 @@ test('ConnectionsPanel and ConnectionDetailsDrawer render masked secret referenc
       onOpenCreateModal: noop,
       onCloseCreateModal: noop,
       onCreatePending: async () => {},
+      onConfigure: async () => {},
+      onTest: async () => {},
+      onRotateCredentials: async () => {},
       onActivate: async () => {},
       onDisable: async () => {},
       onRevoke: async () => {},
@@ -331,6 +339,25 @@ test('ConnectionsPanel and ConnectionDetailsDrawer render masked secret referenc
     provider: sampleProviders[0]!,
     recentWebhooks: [sampleWebhook],
     webhookTotal: 1,
+    deliveryAttempts: [],
+    deliveryTotal: 0,
+    contractCapabilities: [
+      {
+        capability: 'web_enquiry_intake',
+        label: 'Public Web Enquiry Intake',
+        direction: 'inbound',
+        contractVersion: '1.0',
+        status: 'VERIFIED_EXISTING',
+        auditedEndpoint: 'POST /api/public/forms/:slug/submit',
+        httpMethod: 'POST',
+        authMechanism: 'Public form slug + Turnstile / HMAC webhook option',
+        idempotencySupported: true,
+        duplicateSideEffectRisk: 'Low',
+        summary: 'Verified in DialPulse Workspace & Integration Platform.',
+        blockerReason: null,
+        proposedOwnerContract: null,
+      },
+    ],
     relatedMappings: [],
     auditHistory: [
       {
@@ -359,7 +386,7 @@ test('ConnectionsPanel and ConnectionDetailsDrawer render masked secret referenc
       formatTimestamp: formatTs,
     })
   );
-  for (let i = 1; i <= 9; i += 1) {
+  for (let i = 1; i <= 8; i += 1) {
     assert.ok(drawerHtml.includes(`${i}. `));
   }
   assert.ok(drawerHtml.includes('Plaintext secret values are never stored'));
@@ -511,4 +538,114 @@ test('Webhook, Event, DLQ, Mappings, and Audit panels render operational states 
     })
   );
   assert.ok(auditHtml.includes('No integration audit entries match these filters.'));
+});
+
+test('deriveConnectionDisplayState accurately classifies all 7 explicit operational states', () => {
+  assert.equal(deriveConnectionDisplayState(null).label, 'Not configured');
+  assert.equal(
+    deriveConnectionDisplayState({
+      status: 'pending',
+      authStatus: 'unverified',
+      lastFailureCode: null,
+      providerId: 'dialpulse_web',
+    }).label,
+    'Not configured'
+  );
+  assert.equal(
+    deriveConnectionDisplayState({
+      status: 'pending',
+      authStatus: 'missing_secret',
+      lastFailureCode: 'SECRET_NOT_FOUND',
+      providerId: 'dialpulse_web',
+    }).label,
+    'Credentials missing'
+  );
+  assert.equal(
+    deriveConnectionDisplayState(
+      {
+        status: 'pending',
+        authStatus: 'unverified',
+        lastFailureCode: 'CONTRACT_UNAVAILABLE',
+        providerId: 'client_crm',
+      },
+      { status: 'mock_adapter' }
+    ).label,
+    'Contract unavailable'
+  );
+  assert.equal(
+    deriveConnectionDisplayState({
+      status: 'error',
+      authStatus: 'failed',
+      lastFailureCode: 'UPSTREAM_5XX',
+      providerId: 'client_crm',
+    }).label,
+    'Connection failed'
+  );
+  assert.equal(
+    deriveConnectionDisplayState({
+      status: 'active',
+      authStatus: 'verified',
+      lastFailureCode: null,
+      providerId: 'dialpulse_web',
+    }).label,
+    'Connected'
+  );
+  assert.equal(
+    deriveConnectionDisplayState({
+      status: 'disabled',
+      authStatus: 'verified',
+      lastFailureCode: null,
+      providerId: 'dialpulse_web',
+    }).label,
+    'Suspended'
+  );
+  assert.equal(
+    deriveConnectionDisplayState({
+      status: 'revoked',
+      authStatus: 'revoked',
+      lastFailureCode: null,
+      providerId: 'dialpulse_web',
+    }).label,
+    'Revoked'
+  );
+});
+
+test('mapCapabilityStatusMeta and validateCredentialRotationDraft enforce contract & rotation rules', () => {
+  assert.equal(mapCapabilityStatusMeta('VERIFIED_EXISTING').tone, 'success');
+  assert.equal(mapCapabilityStatusMeta('VERIFIED_INCOMPLETE').tone, 'warning');
+  assert.equal(mapCapabilityStatusMeta('NOT_IMPLEMENTED').tone, 'neutral');
+  assert.equal(mapCapabilityStatusMeta('BLOCKED_PENDING_OWNER_CONTRACT').tone, 'error');
+
+  assert.equal(
+    validateCredentialRotationDraft({
+      secretProvider: 'gcp_secret_manager',
+      secretName: 'projects/dialpulse/secrets/crm-v2',
+      secretVersion: '2',
+      graceWindowMinutes: 60,
+      reason: 'Scheduled quarterly rotation',
+    }).valid,
+    true
+  );
+
+  assert.equal(
+    validateCredentialRotationDraft({
+      secretProvider: 'env_dev_only',
+      secretName: 'bad/slash',
+      secretVersion: '2',
+      graceWindowMinutes: 60,
+      reason: 'Invalid env secret',
+    }).valid,
+    false
+  );
+
+  assert.equal(
+    validateCredentialRotationDraft({
+      secretProvider: 'gcp_secret_manager',
+      secretName: 'projects/dialpulse/secrets/crm-v2',
+      secretVersion: '2',
+      graceWindowMinutes: 2000,
+      reason: 'Grace window exceeds 24h',
+    }).valid,
+    false
+  );
 });

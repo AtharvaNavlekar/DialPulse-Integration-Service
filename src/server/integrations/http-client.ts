@@ -46,6 +46,7 @@ export interface SafeHttpRequestOptions {
   tenantId: number;
   correlationId?: string;
   idempotencyKey?: string;
+  contractVersion?: string;
   secretRef?: SecretReference;
   body?: Record<string, unknown>;
   egressPolicy?: {
@@ -62,6 +63,7 @@ export interface SafeHttpResponse<T = unknown> {
   status: number;
   correlationId: string;
   attempts: number;
+  latencyMs: number;
   data: T;
   blockedEgressFields: Array<{
     key: string;
@@ -209,6 +211,8 @@ export class SafeIntegrationHttpClient {
     const headers: Record<string, string> = {
       Accept: 'application/json',
       'X-Correlation-Id': correlationId,
+      'X-DialPulse-Contract-Version': req.contractVersion ?? '1.0',
+      ...(req.tenantId > 0 ? { 'X-Tenant-Id': String(req.tenantId) } : {}),
       ...(req.headers ?? {}),
     };
 
@@ -226,6 +230,7 @@ export class SafeIntegrationHttpClient {
 
     const canRetry = req.method === 'GET' || Boolean(req.idempotencyKey);
     const maxAttempts = canRetry ? 1 + this.maxRetries : 1;
+    const startedAt = Date.now();
 
     let lastError: unknown;
 
@@ -266,6 +271,7 @@ export class SafeIntegrationHttpClient {
             status: response.status,
             correlationId,
             attempts: attempt,
+            latencyMs: Math.max(0, Date.now() - startedAt),
             data,
             blockedEgressFields,
           };

@@ -426,15 +426,28 @@ export const integrationConnections = pgTable(
     connectionName: text('connection_name').notNull(),
     status: text('status').notNull().default('pending'),
     authMode: text('auth_mode').notNull(),
+    authStatus: text('auth_status').notNull().default('unverified'),
+    contractVersion: text('contract_version').notNull().default('1.0'),
     secretRef: jsonb('secret_ref').$type<SecretReference>().notNull(),
+    credentialVersion: integer('credential_version').notNull().default(1),
+    previousSecretRef: jsonb('previous_secret_ref').$type<SecretReference | null>(),
+    previousSecretExpiresAt: timestamp('previous_secret_expires_at', {
+      withTimezone: true,
+    }),
+    rotatedAt: timestamp('rotated_at', { withTimezone: true }),
+    rotatedByUid: text('rotated_by_uid'),
     allowedScopes: jsonb('allowed_scopes').$type<string[]>().notNull().default([]),
     config: jsonb('config').$type<Record<string, unknown>>().notNull().default({}),
     environment: text('environment').notNull().default('development'),
     approvedByUid: text('approved_by_uid'),
     approvedAt: timestamp('approved_at', { withTimezone: true }),
+    lastCheckedAt: timestamp('last_checked_at', { withTimezone: true }),
     lastSuccessAt: timestamp('last_success_at', { withTimezone: true }),
+    lastDeliveryAt: timestamp('last_delivery_at', { withTimezone: true }),
     lastErrorAt: timestamp('last_error_at', { withTimezone: true }),
     lastErrorSummary: text('last_error_summary'),
+    lastFailureCode: text('last_failure_code'),
+    failureCount: integer('failure_count').notNull().default(0),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   },
@@ -446,6 +459,48 @@ export const integrationConnections = pgTable(
     ),
     index('idx_integration_conn_tenant_status').on(table.tenantId, table.status),
     index('idx_integration_conn_provider_status').on(table.providerId, table.status),
+  ]
+);
+
+export const integrationDeliveryAttempts = pgTable(
+  'integration_delivery_attempts',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id')
+      .references(() => tenants.id, { onDelete: 'cascade' })
+      .notNull(),
+    connectionId: integer('connection_id').references(
+      () => integrationConnections.id,
+      { onDelete: 'cascade' }
+    ),
+    providerId: text('provider_id').notNull(),
+    contractVersion: text('contract_version').notNull().default('1.0'),
+    capability: text('capability').notNull(),
+    direction: text('direction').notNull().default('outbound'),
+    eventId: text('event_id'),
+    correlationId: text('correlation_id'),
+    idempotencyKey: text('idempotency_key'),
+    attemptNumber: integer('attempt_number').notNull().default(1),
+    status: text('status').notNull(),
+    httpStatus: integer('http_status'),
+    latencyMs: integer('latency_ms'),
+    errorCode: text('error_code'),
+    sanitizedError: text('sanitized_error'),
+    metadata: jsonb('metadata').$type<Record<string, unknown>>().notNull().default({}),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_int_delivery_tenant_created').on(table.tenantId, table.createdAt),
+    index('idx_int_delivery_conn_created').on(table.connectionId, table.createdAt),
+    index('idx_int_delivery_provider_status').on(table.providerId, table.status),
+    check(
+      'chk_int_delivery_direction',
+      sql`${table.direction} IN ('outbound', 'inbound', 'health_check')`
+    ),
+    check(
+      'chk_int_delivery_status',
+      sql`${table.status} IN ('succeeded', 'failed', 'retryable_failed', 'blocked')`
+    ),
   ]
 );
 

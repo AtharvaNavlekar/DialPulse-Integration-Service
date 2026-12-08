@@ -1,9 +1,16 @@
 import { and, eq } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../../db/index.ts';
-import { activityLogs, leadIntakeRecords } from '../../db/schema.ts';
+import {
+  activityLogs,
+  integrationConnections,
+  leadIntakeRecords,
+} from '../../db/schema.ts';
 import type { AutomationTriggerType } from '../../shared/types.ts';
+import { HttpClientCrmAdapter } from '../adapters/client-crm-http.ts';
+import type { SecretStore } from '../integrations/contracts.ts';
 import { externalIdMappingService } from '../integrations/external-mappings.ts';
+import type { SafeHttpClientOptions } from '../integrations/http-client.ts';
 import { processAutomationTriggerEvent } from '../services/automation-runner.ts';
 import { deliverEventToInbox, type InboxEventRecord } from './inbox-repository.ts';
 import { logPipelineEvent } from './logger.ts';
@@ -18,9 +25,14 @@ import { NonRetryableEventError, type RetryBackoffOptions } from './retry-policy
 
 export const AUTOMATION_CONSUMER_NAME = 'automation-consumer';
 export const WEBHOOK_CONSUMER_PREFIX = 'webhook:';
+export const PROVIDER_CONSUMER_PREFIX = 'provider:';
 
 export function buildWebhookConsumerName(providerId: string): string {
   return `${WEBHOOK_CONSUMER_PREFIX}${providerId}`;
+}
+
+export function buildProviderConsumerName(providerId: string): string {
+  return `${PROVIDER_CONSUMER_PREFIX}${providerId}`;
 }
 
 export type InboxEventHandler = (event: InboxEventRecord) => Promise<void>;
@@ -43,7 +55,26 @@ const AutomationConsumerPayloadSchema = z
   })
   .passthrough();
 
-export function createDefaultConsumers(): RegisteredConsumer[] {
+const ProviderLeadSyncPayloadSchema = z
+  .object({
+    connectionId: z.coerce.number().int().positive().optional(),
+    leadIntakeId: z.coerce.number().int().positive(),
+    applicantName: z.string().trim().min(1).max(160),
+    productInterest: z.string().trim().min(1).max(120),
+    correlationId: z.string().trim().min(1).optional(),
+    idempotencyKey: z.string().trim().min(4).max(180).optional(),
+  })
+  .passthrough();
+
+export interface CreateDefaultConsumersOptions {
+  secretStore?: SecretStore;
+  fetchImpl?: SafeHttpClientOptions['fetchImpl'];
+  nodeEnv?: string;
+}
+
+export function createDefaultConsumers(
+  options: CreateDefaultConsumersOptions = {}
+): RegisteredConsumer[] {
   return [
     {
       name: AUTOMATION_CONSUMER_NAME,
@@ -277,6 +308,84 @@ export function createDefaultConsumers(): RegisteredConsumer[] {
           .onConflictDoNothing({
             target: [activityLogs.tenantId, activityLogs.idempotencyKey],
           });
+      },
+    },
+    {
+      name: buildProviderConsumerName('client_crm'),
+      eventTypes: ['integration_lead_sync_requested'],
+      handler: async (inboxEvent) => {
+        const parsed = ProviderLeadSyncPayloadSchema.safeParse(
+          inboxEvent.payload ?? {}
+        );
+        if (!parsed.success) {
+          throw new NonRetryableEventError(
+            `Invalid client_crm lead sync payload: ${parsed.error.issues[0]?.message ?? 'malformed payload'}`,
+            'INVALID_EVENT_PAYLOAD'
+          );
+        }
+
+        const payload = parsed.data;
+        const connRows = await db
+          .select()
+          .from(integrationConnections)
+          .where(
+            payload.connectionId
+              ? and(
+                  eq(integrationConnections.id, payload.connectionId),
+                  eq(integrationConnections.tenantId, inboxEvent.tenantId),
+                  eq(integrationConnections.providerId, 'client_crm'),
+                  eq(integrationConnections.status, 'active')
+                )
+              : and(
+                  eq(integrationConnections.tenantId, inboxEvent.tenantId),
+                  eq(integrationConnections.providerId, 'client_crm'),
+                  eq(integrationConnections.status, 'active')
+                )
+          )
+          .limit(1);
+
+        const connection = connRows[0];
+        if (!connection) {
+          throw new NonRetryableEventError(
+            `No active client_crm integration connection exists for tenant ${inboxEvent.tenantId}.`,
+            'NO_ACTIVE_CLIENT_CRM_CONNECTION'
+          );
+        }
+
+        const cfg = (connection.config ?? {}) as Record<string, unknown>;
+        const allowedHosts = Array.isArray(cfg.allowedHosts)
+          ? cfg.allowedHosts.filter((h): h is string => typeof h === 'string')
+          : [];
+
+        const adapter = new HttpClientCrmAdapter({
+          endpointConfig: {
+            contractConfirmed: cfg.contractConfirmed === true,
+            baseUrl: typeof cfg.baseUrl === 'string' ? cfg.baseUrl : undefined,
+            allowedHosts,
+            leadIntakePath:
+              typeof cfg.leadIntakePath === 'string'
+                ? cfg.leadIntakePath
+                : undefined,
+            allowInsecureLocalhost: cfg.allowInsecureLocalhost === true,
+            timeoutMs:
+              typeof cfg.timeoutMs === 'number' ? cfg.timeoutMs : 8_000,
+            maxRetries: 0, // Retries are managed durably by event_inbox!
+          },
+          secretStore: options.secretStore,
+          fetchImpl: options.fetchImpl,
+          nodeEnv: options.nodeEnv,
+        });
+
+        await adapter.syncLeadIntake({
+          tenantId: inboxEvent.tenantId,
+          connectionId: connection.id,
+          leadIntakeId: payload.leadIntakeId,
+          applicantName: payload.applicantName,
+          productInterest: payload.productInterest,
+          correlationId: payload.correlationId,
+          idempotencyKey: payload.idempotencyKey,
+          eventId: inboxEvent.eventId,
+        });
       },
     },
   ];

@@ -2,6 +2,7 @@ import React from 'react';
 import { Lock, Plus, ShieldAlert } from 'lucide-react';
 import {
   canManageConnections,
+  mapCapabilityStatusMeta,
   mapProviderStatusLabel,
 } from '../../shared/integrations-console.ts';
 import type {
@@ -19,6 +20,7 @@ interface ProviderCatalogPanelProps {
   ecosystemAdapters: {
     clientCrm: EcosystemAdapterStatusSummary;
     centralCrm: EcosystemAdapterStatusSummary;
+    dialpulseWeb?: EcosystemAdapterStatusSummary;
   } | null;
   secretManager: SecretStorageReadinessSummary | null;
   permissions: RoleConfig;
@@ -72,7 +74,7 @@ export function ProviderCatalogPanel({
       {!canCreate && (
         <AlertBanner
           tone="info"
-          message="Read-only view: creating or activating tenant integration connections requires Workspace Admin settings management permission."
+          message="Read-only view: creating or activating tenant integration connections requires connection management permission."
         />
       )}
 
@@ -90,7 +92,11 @@ export function ProviderCatalogPanel({
               ? ecosystemAdapters?.clientCrm
               : provider.providerId === 'central_crm'
                 ? ecosystemAdapters?.centralCrm
-                : null;
+                : provider.providerId === 'dialpulse_web'
+                  ? ecosystemAdapters?.dialpulseWeb
+                  : null;
+
+          const capabilityMatrix = provider.capabilityMatrix ?? [];
 
           return (
             <Card key={provider.providerId} className="p-5 flex flex-col justify-between gap-4">
@@ -101,7 +107,8 @@ export function ProviderCatalogPanel({
                       {provider.name}
                     </h3>
                     <div className="text-[11px] font-mono text-[var(--dp-on-surface-variant)] mt-0.5">
-                      {provider.providerId} · {provider.category}
+                      {provider.providerId} · {provider.category} · contract v
+                      {provider.contractVersion ?? '1.0'}
                     </div>
                   </div>
                   <StatusIndicator tone={statusMeta.tone} label={statusMeta.label} />
@@ -139,31 +146,62 @@ export function ProviderCatalogPanel({
                       {provider.requiredScopes.join(', ')}
                     </span>
                   </div>
-                  <div className="text-[var(--dp-on-surface-variant)]">
-                    Capabilities:{' '}
-                    <span className="font-mono text-[var(--dp-on-surface)]">
-                      {provider.capabilities.join(', ')}
-                    </span>
-                  </div>
                 </div>
+
+                {capabilityMatrix.length > 0 && (
+                  <div className="border border-[var(--dp-outline-variant)] rounded-[var(--dp-radius-sm)] overflow-hidden">
+                    <table className="w-full text-left text-[11px]">
+                      <thead className="bg-[var(--dp-surface-container-low)] border-b border-[var(--dp-outline-variant)] text-[var(--dp-on-surface-variant)]">
+                        <tr>
+                          <th className="py-1.5 px-2.5 font-medium">Audited Capability</th>
+                          <th className="py-1.5 px-2.5 font-medium">Status</th>
+                          <th className="py-1.5 px-2.5 font-medium">Idempotency</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[var(--dp-outline-variant)]">
+                        {capabilityMatrix.map((cap) => {
+                          const capMeta = mapCapabilityStatusMeta(cap.status);
+                          return (
+                            <tr key={cap.capability}>
+                              <td className="py-1.5 px-2.5">
+                                <div className="font-medium text-[var(--dp-on-surface)]">
+                                  {cap.label}
+                                </div>
+                                <div className="font-mono text-[10px] text-[var(--dp-on-surface-variant)]">
+                                  {cap.auditedEndpoint ?? 'No external endpoint'}
+                                </div>
+                              </td>
+                              <td className="py-1.5 px-2.5">
+                                <StatusIndicator tone={capMeta.tone} label={capMeta.label} />
+                              </td>
+                              <td className="py-1.5 px-2.5 font-mono text-[var(--dp-on-surface-variant)]">
+                                {cap.idempotencySupported ? 'Safe' : 'Risk'}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
 
                 {isPlanned && (
                   <div className="p-3 rounded-[var(--dp-radius-sm)] bg-[var(--dp-warning-container)]/40 border border-[var(--dp-warning)]/30 text-[12px] text-[var(--dp-on-warning-container)] flex items-start gap-2">
                     <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
-                    <span>
-                      Activation blocked: {provider.costModelNote}
-                    </span>
+                    <span>Activation blocked: {provider.costModelNote}</span>
                   </div>
                 )}
 
-                {adapterInfo && adapterInfo.contractStatus === 'blocked_pending_api_contract' && (
-                  <div className="p-3 rounded-[var(--dp-radius-sm)] bg-[var(--dp-surface-container-low)] border border-[var(--dp-outline-variant)] text-[12px] text-[var(--dp-on-surface-variant)] flex items-start gap-2">
-                    <ShieldAlert className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[var(--dp-warning-text)]" aria-hidden="true" />
-                    <span>
-                      Live outbound calls blocked pending confirmed REST API contract & credentials ({adapterInfo.missingContractDetails[0]}).
-                    </span>
-                  </div>
-                )}
+                {adapterInfo &&
+                  adapterInfo.contractStatus !== 'contract_configured_for_endpoint' && (
+                    <div className="p-3 rounded-[var(--dp-radius-sm)] bg-[var(--dp-surface-container-low)] border border-[var(--dp-outline-variant)] text-[12px] text-[var(--dp-on-surface-variant)] flex items-start gap-2">
+                      <ShieldAlert
+                        className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[var(--dp-warning-text)]"
+                        aria-hidden="true"
+                      />
+                      <span>{adapterInfo.missingContractDetails[0]}</span>
+                    </div>
+                  )}
               </div>
 
               <div className="pt-3 border-t border-[var(--dp-outline-variant)] flex items-center justify-between gap-3">
@@ -178,7 +216,7 @@ export function ProviderCatalogPanel({
                     isPlanned
                       ? 'Planned unapproved providers cannot be provisioned until approved.'
                       : !canCreate
-                        ? 'Requires Workspace Admin permission'
+                        ? 'Requires connection management permission'
                         : undefined
                   }
                   onClick={() => onCreatePendingForProvider(provider)}

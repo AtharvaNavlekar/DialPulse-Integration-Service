@@ -7,6 +7,8 @@ import { deliverEventToInbox } from '../events/inbox-repository.ts';
 import { logPipelineEvent } from '../events/logger.ts';
 import { sanitizeEventError } from '../events/retry-policy.ts';
 import type { SecretStore } from '../integrations/contracts.ts';
+import { validateProviderWebhookData } from '../integrations/contract-registry.ts';
+import { recordDeliveryAttempt } from '../integrations/delivery-service.ts';
 import { getProviderRegistryEntry } from '../integrations/provider-registry.ts';
 import { defaultSecretStore } from '../integrations/secret-store.ts';
 import {
@@ -170,10 +172,13 @@ export function createWebhookRouter(
         normalizedHeaders[key.toLowerCase()] = Array.isArray(val) ? val[0] : val;
       }
 
+      const verificationStartedAt = Date.now();
       const verification = await verifier.verify({
         rawBody,
         headers: normalizedHeaders,
         secretRef: connection.secretRef,
+        previousSecretRef: connection.previousSecretRef ?? null,
+        previousSecretExpiresAt: connection.previousSecretExpiresAt ?? null,
         maxReplayWindowSeconds,
       });
 
@@ -191,6 +196,22 @@ export function createWebhookRouter(
           processingStatus: 'rejected',
           httpStatus: 401,
           sanitizedFailureReason: failureReason,
+        });
+
+        await recordDeliveryAttempt({
+          tenantId: connection.tenantId,
+          connectionId: connection.id,
+          providerId,
+          contractVersion: connection.contractVersion,
+          capability: 'event_delivery',
+          direction: 'inbound',
+          correlationId: normalizedHeaders['x-correlation-id'] ?? null,
+          status: 'failed',
+          httpStatus: 401,
+          latencyMs: Date.now() - verificationStartedAt,
+          errorCode: verification.outcome.toUpperCase(),
+          error: failureReason,
+          metadata: { verificationOutcome: verification.outcome },
         });
 
         logPipelineEvent({
@@ -277,11 +298,61 @@ export function createWebhookRouter(
           sanitizedFailureReason:
             sanitization.rejectedReason ?? 'Restricted payload fields rejected.',
         });
+        await recordDeliveryAttempt({
+          tenantId: connection.tenantId,
+          connectionId: connection.id,
+          providerId,
+          contractVersion: connection.contractVersion,
+          capability: payload.eventType,
+          direction: 'inbound',
+          status: 'failed',
+          httpStatus: 400,
+          latencyMs: Date.now() - verificationStartedAt,
+          errorCode: 'RESTRICTED_FIELD_REJECTED',
+          error: sanitization.rejectedReason ?? 'Restricted payload fields rejected.',
+        });
         res.status(400).json({
           error:
             sanitization.rejectedReason ??
             'Webhook payload contains restricted KYC/financial fields.',
         });
+        return;
+      }
+
+      const contractValidation = validateProviderWebhookData(
+        providerId,
+        payload.eventType,
+        sanitization.sanitizedData
+      );
+      if (!contractValidation.valid) {
+        const contractError =
+          contractValidation.reason ?? 'Webhook data failed contract schema validation.';
+        await db.insert(providerWebhookLogs).values({
+          tenantId: connection.tenantId,
+          connectionId: connection.id,
+          providerId,
+          providerEventId: verification.providerEventId ?? payload.eventId ?? null,
+          eventType: payload.eventType,
+          payloadSha256,
+          verificationOutcome: 'verified',
+          processingStatus: 'rejected',
+          httpStatus: 400,
+          sanitizedFailureReason: contractError.slice(0, 300),
+        });
+        await recordDeliveryAttempt({
+          tenantId: connection.tenantId,
+          connectionId: connection.id,
+          providerId,
+          contractVersion: connection.contractVersion,
+          capability: payload.eventType,
+          direction: 'inbound',
+          status: 'failed',
+          httpStatus: 400,
+          latencyMs: Date.now() - verificationStartedAt,
+          errorCode: 'CONTRACT_SCHEMA_INVALID',
+          error: contractError,
+        });
+        res.status(400).json({ error: contractError });
         return;
       }
 
@@ -335,6 +406,27 @@ export function createWebhookRouter(
         };
       });
 
+      await recordDeliveryAttempt({
+        tenantId: connection.tenantId,
+        connectionId: connection.id,
+        providerId,
+        contractVersion: connection.contractVersion,
+        capability: payload.eventType,
+        direction: 'inbound',
+        eventId: inboxEventId,
+        correlationId: normalizedHeaders['x-correlation-id'] ?? null,
+        idempotencyKey: providerEventId,
+        status: 'succeeded',
+        httpStatus: txOutcome.httpStatus,
+        latencyMs: Date.now() - verificationStartedAt,
+        metadata: {
+          duplicate: !txOutcome.inserted,
+          verifiedWithPreviousSecret: Boolean(verification.verifiedWithPreviousSecret),
+          matchedSecretVersion: verification.matchedSecretVersion ?? null,
+        },
+        authStatusUpdate: 'verified',
+      });
+
       logPipelineEvent({
         event: txOutcome.inserted
           ? 'webhook_event_accepted'
@@ -345,6 +437,7 @@ export function createWebhookRouter(
         eventId: inboxEventId,
         eventType: payload.eventType,
         inboxId: txOutcome.inboxId,
+        verifiedWithPreviousSecret: Boolean(verification.verifiedWithPreviousSecret),
       });
 
       res.status(txOutcome.httpStatus).json({
@@ -352,6 +445,7 @@ export function createWebhookRouter(
         duplicate: !txOutcome.inserted,
         eventId: inboxEventId,
         inboxId: txOutcome.inboxId,
+        verifiedWithPreviousSecret: Boolean(verification.verifiedWithPreviousSecret),
       });
     } catch (error) {
       logPipelineEvent({

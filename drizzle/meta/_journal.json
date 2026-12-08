@@ -50,6 +50,13 @@
       "when": 1794936850788,
       "tag": "0006_cost_control_center",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1795106588958,
+      "tag": "0007_integration_contracts_credentials_deliveries",
+      "breakpoints": true
     }
   ]
 }

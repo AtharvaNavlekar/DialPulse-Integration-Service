@@ -444,3 +444,55 @@ export const defaultSecretStore = new CompositeSecretStore({
   envDevStore: defaultEnvDevSecretStore,
   gcpStore: defaultGcpSecretStore,
 });
+
+export interface SecretValidationResult {
+  valid: boolean;
+  code?: SecretResolutionError['code'] | 'SECRET_EMPTY';
+  message?: string;
+}
+
+/**
+ * Safely validates that a SecretReference is well-formed and resolvable by the
+ * configured SecretStore without ever returning or logging the plaintext value.
+ */
+export async function validateSecretReference(
+  ref: SecretReference,
+  secretStore: SecretStore = defaultSecretStore
+): Promise<SecretValidationResult> {
+  const parsed = SecretReferenceSchema.safeParse(ref);
+  if (!parsed.success) {
+    return {
+      valid: false,
+      code: 'INVALID_SECRET_REFERENCE',
+      message: parsed.error.issues[0]?.message ?? 'Malformed SecretReference.',
+    };
+  }
+
+  try {
+    const resolved = await secretStore.resolveSecret(parsed.data);
+    if (!resolved || !resolved.trim()) {
+      return {
+        valid: false,
+        code: 'SECRET_EMPTY',
+        message: 'Resolved secret value was empty.',
+      };
+    }
+    return { valid: true };
+  } catch (error) {
+    if (error instanceof SecretResolutionError) {
+      return {
+        valid: false,
+        code: error.code,
+        message: error.message,
+      };
+    }
+    return {
+      valid: false,
+      code: 'SECRET_STORE_UNCONFIGURED',
+      message:
+        error instanceof Error
+          ? error.message
+          : 'Unable to validate secret reference.',
+    };
+  }
+}

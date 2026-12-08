@@ -318,19 +318,27 @@ export function IntegrationOverviewPanel({
 
       {/* Honest Ecosystem Adapter Blockers */}
       <Card className="p-5 space-y-3">
-        <div className="flex items-center gap-2">
-          <ShieldAlert className="w-4 h-4 text-[var(--dp-warning-text)]" aria-hidden="true" />
-          <h2 className="text-[15px] font-semibold text-[var(--dp-on-surface)]">
-            External DialPulse CRM Adapter Readiness
-          </h2>
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <ShieldAlert className="w-4 h-4 text-[var(--dp-warning-text)]" aria-hidden="true" />
+            <h2 className="text-[15px] font-semibold text-[var(--dp-on-surface)]">
+              External DialPulse Ecosystem Contract Readiness
+            </h2>
+          </div>
+          <span className="font-mono text-[11px] text-[var(--dp-on-surface-variant)]">
+            Contract Registry v{overview.contractVersion ?? '1.0'}
+          </span>
         </div>
         <p className="text-[12px] text-[var(--dp-on-surface-variant)]">
-          External CRM synchronization runs behind boundary adapters. Live HTTP delivery remains blocked until confirmed REST endpoints and GCP Secret Manager IAM credentials are provisioned.
+          External application boundaries are audited against actual repository contracts. Live S2S calls remain blocked until confirmed service auth, idempotency, and GCP Secret Manager IAM credentials are provisioned.
         </p>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-[12px]">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-[12px]">
           {[
             { label: 'Client CRM Adapter', summary: overview.ecosystemAdapters.clientCrm },
             { label: 'Central CRM Adapter', summary: overview.ecosystemAdapters.centralCrm },
+            ...(overview.ecosystemAdapters.dialpulseWeb
+              ? [{ label: 'DialPulse Web Intake', summary: overview.ecosystemAdapters.dialpulseWeb }]
+              : []),
           ].map(({ label, summary }) => (
             <div
               key={summary.providerId}
@@ -346,8 +354,11 @@ export function IntegrationOverviewPanel({
                   }
                   label={
                     summary.contractStatus === 'contract_configured_for_endpoint'
-                      ? 'Endpoint Configured (Dry/Adapter)'
-                      : 'Blocked · Pending API Contract'
+                      ? 'Endpoint Configured'
+                      : summary.contractStatus ===
+                          'workspace_intake_ready_web_dispatch_unimplemented'
+                        ? 'Workspace Ready · Web Pending'
+                        : 'Blocked · Pending S2S Contract'
                   }
                 />
               </div>

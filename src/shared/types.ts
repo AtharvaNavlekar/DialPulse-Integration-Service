@@ -445,6 +445,84 @@ export type IntegrationConnectionStatus =
   | 'error'
   | 'revoked';
 
+export type IntegrationConnectionAuthStatus =
+  | 'unverified'
+  | 'verified'
+  | 'failed'
+  | 'missing_secret'
+  | 'revoked';
+
+export type ConnectionDisplayState =
+  | 'not_configured'
+  | 'credentials_missing'
+  | 'contract_unavailable'
+  | 'connection_failed'
+  | 'connected'
+  | 'suspended'
+  | 'revoked';
+
+export type ContractCapabilityStatus =
+  | 'VERIFIED_EXISTING'
+  | 'VERIFIED_INCOMPLETE'
+  | 'NOT_IMPLEMENTED'
+  | 'BLOCKED_PENDING_OWNER_CONTRACT';
+
+export interface ProviderCapabilityContractRecord {
+  capability: string;
+  label: string;
+  direction: 'outbound' | 'inbound' | 'bidirectional';
+  contractVersion: string;
+  status: ContractCapabilityStatus;
+  auditedEndpoint: string | null;
+  httpMethod: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'WEBHOOK' | null;
+  authMechanism: string;
+  idempotencySupported: boolean;
+  duplicateSideEffectRisk: string;
+  summary: string;
+  blockerReason: string | null;
+  proposedOwnerContract: string | null;
+}
+
+export interface ProviderContractDefinitionRecord {
+  providerId: string;
+  providerName: string;
+  externalRepo: string;
+  auditedCommitSha: string;
+  contractVersion: string;
+  errorEnvelopeFormat: string;
+  capabilities: ProviderCapabilityContractRecord[];
+}
+
+export interface IntegrationContractRegistryPayload {
+  currentVersion: string;
+  supportedVersions: string[];
+  deprecatedVersions: Array<{
+    version: string;
+    deprecatedAt: string;
+    sunsetAt: string;
+    replacementVersion: string;
+    migrationNote: string;
+  }>;
+  deprecationPolicy: {
+    currentVersion: string;
+    supportedVersions: string[];
+    minimumDeprecationNoticeDays: number;
+    backwardCompatibilityRule: string;
+    sunsetBehavior: string;
+  };
+  conventions: {
+    correlationHeader: string;
+    tenantHeader: string;
+    contractVersionHeader: string;
+    idempotencyHeader: string;
+    webhookSignatureHeader: string;
+    webhookTimestampHeader: string;
+    webhookEventIdHeader: string;
+    deliverySemantics: string;
+  };
+  providers: ProviderContractDefinitionRecord[];
+}
+
 export interface IntegrationSecretReference {
   provider: 'gcp_secret_manager' | 'env_dev_only';
   secretName: string;
@@ -468,7 +546,10 @@ export interface SecretStorageReadinessSummary {
 export interface EcosystemAdapterStatusSummary {
   providerId: string;
   mode: 'mock_adapter' | 'live_api';
-  contractStatus: 'blocked_pending_api_contract' | 'contract_configured_for_endpoint';
+  contractStatus:
+    | 'blocked_pending_api_contract'
+    | 'contract_configured_for_endpoint'
+    | 'workspace_intake_ready_web_dispatch_unimplemented';
   missingContractDetails: string[];
 }
 
@@ -486,6 +567,8 @@ export interface ProviderCatalogEntry {
   maxDataClassification: 'public' | 'internal' | 'confidential' | 'restricted';
   connectionLifecycle: string[];
   costModelNote: string;
+  contractVersion?: string;
+  capabilityMatrix?: ProviderCapabilityContractRecord[];
 }
 
 export interface IntegrationConnectionRecord {
@@ -495,17 +578,77 @@ export interface IntegrationConnectionRecord {
   connectionName: string;
   status: IntegrationConnectionStatus;
   authMode: 'service_jwt' | 'oauth2' | 'api_key_hmac' | 'webhook_hmac';
+  authStatus?: IntegrationConnectionAuthStatus;
+  contractVersion?: string;
   secretRef: IntegrationSecretReference;
+  credentialVersion?: number;
+  previousSecretRef?: IntegrationSecretReference | null;
+  previousSecretExpiresAt?: string | null;
+  rotatedAt?: string | null;
+  rotatedByUid?: string | null;
   allowedScopes: string[];
   config: Record<string, unknown>;
   environment: 'development' | 'staging' | 'production';
   approvedByUid: string | null;
   approvedAt: string | null;
+  lastCheckedAt?: string | null;
   lastSuccessAt: string | null;
+  lastDeliveryAt?: string | null;
   lastErrorAt: string | null;
   lastErrorSummary: string | null;
+  lastFailureCode?: string | null;
+  failureCount?: number;
+  pendingEventsCount?: number;
+  dlqEventsCount?: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface IntegrationDeliveryAttemptRecord {
+  id: number;
+  tenantId: number;
+  connectionId: number | null;
+  providerId: string;
+  contractVersion: string;
+  capability: string;
+  direction: 'outbound' | 'inbound' | 'health_check';
+  eventId: string | null;
+  correlationId: string | null;
+  idempotencyKey: string | null;
+  attemptNumber: number;
+  status: 'succeeded' | 'failed' | 'retryable_failed' | 'blocked';
+  httpStatus: number | null;
+  latencyMs: number | null;
+  errorCode: string | null;
+  sanitizedError: string | null;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface ConnectionValidationReportRecord {
+  connectionId: number;
+  providerId: string;
+  valid: boolean;
+  contractAvailable: boolean;
+  authStatus: IntegrationConnectionAuthStatus;
+  checks: Array<{
+    key: string;
+    label: string;
+    passed: boolean;
+    message: string;
+  }>;
+}
+
+export interface ConnectionHealthTestPayload {
+  connection: IntegrationConnectionRecord;
+  healthy: boolean;
+  contractAvailable: boolean;
+  authStatus: IntegrationConnectionAuthStatus;
+  httpStatus: number | null;
+  latencyMs: number;
+  errorCode: string | null;
+  message: string;
+  correlationId: string;
 }
 
 export interface WebhookLogRecord {
@@ -602,6 +745,7 @@ export interface IntegrationWorkerHealth {
 
 export interface IntegrationOverviewPayload {
   providersTotal: number;
+  contractVersion?: string;
   connections: {
     total: number;
     active: number;
@@ -641,14 +785,18 @@ export interface IntegrationOverviewPayload {
   ecosystemAdapters: {
     clientCrm: EcosystemAdapterStatusSummary;
     centralCrm: EcosystemAdapterStatusSummary;
+    dialpulseWeb?: EcosystemAdapterStatusSummary;
   };
 }
 
 export interface ConnectionDetailsPayload {
   connection: IntegrationConnectionRecord;
   provider: ProviderCatalogEntry | null;
+  contractCapabilities?: ProviderCapabilityContractRecord[];
   recentWebhooks: WebhookLogRecord[];
   webhookTotal: number;
+  deliveryAttempts?: IntegrationDeliveryAttemptRecord[];
+  deliveryTotal?: number;
   relatedMappings: Array<{
     id: number;
     tenantId: number;

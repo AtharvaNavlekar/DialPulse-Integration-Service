@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { and, desc, eq, gte, ilike, lte, or, sql } from 'drizzle-orm';
 import { db } from '../../db/index.ts';
 import {
@@ -12,8 +13,23 @@ import {
 } from '../../db/schema.ts';
 import { HttpCentralCrmAdapter } from '../adapters/central-crm-http.ts';
 import { HttpClientCrmAdapter } from '../adapters/client-crm-http.ts';
+import { DialPulseWebAdapter } from '../adapters/dialpulse-web-adapter.ts';
 import type { WorkerHealthSnapshot } from '../events/event-worker.ts';
 import type { SecretReference, SecretStore } from './contracts.ts';
+import {
+  CURRENT_CONTRACT_VERSION,
+  evaluateContractCompatibility,
+  getProviderContractDefinition,
+} from './contract-registry.ts';
+import {
+  getProviderQueueStatsByTenant,
+  queryDeliveryAttemptsByTenant,
+  recordDeliveryAttempt,
+} from './delivery-service.ts';
+import {
+  validateOutboundDestination,
+  type SafeHttpClientOptions,
+} from './http-client.ts';
 import {
   PROVIDER_REGISTRY,
   getProviderRegistryEntry,
@@ -25,6 +41,7 @@ import {
   defaultSecretStore,
   getSecretStorageStatus,
   maskSecretReference,
+  validateSecretReference,
 } from './secret-store.ts';
 import { getWebhookVerifier } from './webhook-verifier.ts';
 
@@ -34,6 +51,13 @@ export type ConnectionStatus =
   | 'active'
   | 'disabled'
   | 'error'
+  | 'revoked';
+
+export type ConnectionAuthStatus =
+  | 'unverified'
+  | 'verified'
+  | 'failed'
+  | 'missing_secret'
   | 'revoked';
 
 export class ConnectionLifecycleError extends Error {
@@ -53,21 +77,35 @@ export interface SafeIntegrationConnectionView {
   connectionName: string;
   status: ConnectionStatus;
   authMode: string;
+  authStatus: ConnectionAuthStatus;
+  contractVersion: string;
   secretRef: SecretReference;
+  credentialVersion: number;
+  previousSecretRef: SecretReference | null;
+  previousSecretExpiresAt: Date | null;
+  rotatedAt: Date | null;
+  rotatedByUid: string | null;
   allowedScopes: string[];
   config: Record<string, unknown>;
   environment: string;
   approvedByUid: string | null;
   approvedAt: Date | null;
+  lastCheckedAt: Date | null;
   lastSuccessAt: Date | null;
+  lastDeliveryAt: Date | null;
   lastErrorAt: Date | null;
   lastErrorSummary: string | null;
+  lastFailureCode: string | null;
+  failureCount: number;
+  pendingEventsCount?: number;
+  dlqEventsCount?: number;
   createdAt: Date;
   updatedAt: Date;
 }
 
 export function toSafeConnectionView(
-  row: typeof integrationConnections.$inferSelect
+  row: typeof integrationConnections.$inferSelect,
+  queueStats?: { pendingEventsCount: number; dlqEventsCount: number }
 ): SafeIntegrationConnectionView {
   return {
     id: row.id,
@@ -76,17 +114,56 @@ export function toSafeConnectionView(
     connectionName: row.connectionName,
     status: row.status as ConnectionStatus,
     authMode: row.authMode,
+    authStatus: (row.authStatus ?? 'unverified') as ConnectionAuthStatus,
+    contractVersion: row.contractVersion ?? CURRENT_CONTRACT_VERSION,
     secretRef: maskSecretReference(row.secretRef),
+    credentialVersion: Number(row.credentialVersion ?? 1),
+    previousSecretRef: row.previousSecretRef
+      ? maskSecretReference(row.previousSecretRef)
+      : null,
+    previousSecretExpiresAt: row.previousSecretExpiresAt ?? null,
+    rotatedAt: row.rotatedAt ?? null,
+    rotatedByUid: row.rotatedByUid ?? null,
     allowedScopes: row.allowedScopes ?? [],
     config: row.config ?? {},
     environment: row.environment,
     approvedByUid: row.approvedByUid,
     approvedAt: row.approvedAt,
+    lastCheckedAt: row.lastCheckedAt ?? null,
     lastSuccessAt: row.lastSuccessAt,
+    lastDeliveryAt: row.lastDeliveryAt ?? null,
     lastErrorAt: row.lastErrorAt,
     lastErrorSummary: row.lastErrorSummary,
+    lastFailureCode: row.lastFailureCode ?? null,
+    failureCount: Number(row.failureCount ?? 0),
+    ...(queueStats
+      ? {
+          pendingEventsCount: queueStats.pendingEventsCount,
+          dlqEventsCount: queueStats.dlqEventsCount,
+        }
+      : {}),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
+  };
+}
+
+function extractOutboundConfig(config: Record<string, unknown>): {
+  baseUrl?: string;
+  allowedHosts: string[];
+  allowInsecureLocalhost: boolean;
+} {
+  const baseUrl =
+    typeof config.baseUrl === 'string' && config.baseUrl.trim()
+      ? config.baseUrl.trim()
+      : undefined;
+  const rawHosts = Array.isArray(config.allowedHosts)
+    ? config.allowedHosts.filter((h): h is string => typeof h === 'string' && h.trim().length > 0)
+    : [];
+  const allowInsecureLocalhost = config.allowInsecureLocalhost === true;
+  return {
+    baseUrl,
+    allowedHosts: rawHosts.map((h) => h.trim()),
+    allowInsecureLocalhost,
   };
 }
 
@@ -99,6 +176,7 @@ export interface CreatePendingConnectionInput {
   allowedScopes: string[];
   config: Record<string, unknown>;
   environment: 'development' | 'staging' | 'production';
+  contractVersion?: string;
   actorUid: string;
   actorLabel: string;
 }
@@ -121,6 +199,15 @@ export async function createPendingConnection(
     );
   }
 
+  const contractVersion = (input.contractVersion ?? CURRENT_CONTRACT_VERSION).trim();
+  const compat = evaluateContractCompatibility(contractVersion);
+  if (!compat.compatible) {
+    throw new ConnectionLifecycleError(
+      422,
+      compat.reason ?? `Unsupported contract version "${contractVersion}".`
+    );
+  }
+
   const parsedSecretRef = SecretReferenceSchema.safeParse(input.secretRef);
   if (!parsedSecretRef.success) {
     throw new ConnectionLifecycleError(
@@ -138,6 +225,21 @@ export async function createPendingConnection(
     );
   }
 
+  const outboundCfg = extractOutboundConfig(input.config);
+  if (outboundCfg.baseUrl) {
+    try {
+      validateOutboundDestination(outboundCfg.baseUrl, {
+        allowedHosts: outboundCfg.allowedHosts,
+        allowInsecureLocalhost: outboundCfg.allowInsecureLocalhost,
+      });
+    } catch (error) {
+      throw new ConnectionLifecycleError(
+        400,
+        error instanceof Error ? error.message : 'Invalid outbound baseUrl configuration.'
+      );
+    }
+  }
+
   const normalizedName = input.connectionName.trim();
   const dedupedScopes = Array.from(
     new Set(input.allowedScopes.map((s) => s.trim()).filter(Boolean))
@@ -153,7 +255,10 @@ export async function createPendingConnection(
           connectionName: normalizedName,
           status: 'pending',
           authMode: input.authMode,
+          authStatus: 'unverified',
+          contractVersion,
           secretRef: parsedSecretRef.data,
+          credentialVersion: 1,
           allowedScopes: dedupedScopes,
           config: input.config,
           environment: input.environment,
@@ -173,6 +278,7 @@ export async function createPendingConnection(
           providerId: provider.providerId,
           status: 'pending',
           environment: input.environment,
+          contractVersion,
         },
       });
 
@@ -195,6 +301,684 @@ export async function createPendingConnection(
   }
 }
 
+export interface ConfigureConnectionInput {
+  tenantId: number;
+  connectionId: number;
+  connectionName?: string;
+  allowedScopes?: string[];
+  config?: Record<string, unknown>;
+  environment?: 'development' | 'staging' | 'production';
+  contractVersion?: string;
+  actorUid: string;
+  actorLabel: string;
+}
+
+export async function configureConnection(
+  input: ConfigureConnectionInput
+): Promise<SafeIntegrationConnectionView> {
+  const rows = await db
+    .select()
+    .from(integrationConnections)
+    .where(
+      and(
+        eq(integrationConnections.id, input.connectionId),
+        eq(integrationConnections.tenantId, input.tenantId)
+      )
+    )
+    .limit(1);
+
+  const conn = rows[0];
+  if (!conn) {
+    throw new ConnectionLifecycleError(404, 'Integration connection not found.');
+  }
+
+  if (conn.status === 'revoked') {
+    throw new ConnectionLifecycleError(
+      409,
+      'Revoked connections cannot be reconfigured. Create a new pending connection.'
+    );
+  }
+
+  let nextContractVersion = conn.contractVersion ?? CURRENT_CONTRACT_VERSION;
+  if (input.contractVersion !== undefined) {
+    const compat = evaluateContractCompatibility(input.contractVersion);
+    if (!compat.compatible) {
+      throw new ConnectionLifecycleError(
+        422,
+        compat.reason ?? `Unsupported contract version "${input.contractVersion}".`
+      );
+    }
+    nextContractVersion = compat.requestedVersion;
+  }
+
+  let nextConfig = conn.config ?? {};
+  if (input.config !== undefined) {
+    try {
+      assertNonSensitiveConfig(input.config);
+    } catch (error) {
+      throw new ConnectionLifecycleError(
+        400,
+        error instanceof Error ? error.message : 'Config contains sensitive keys.'
+      );
+    }
+    const outboundCfg = extractOutboundConfig(input.config);
+    if (outboundCfg.baseUrl) {
+      try {
+        validateOutboundDestination(outboundCfg.baseUrl, {
+          allowedHosts: outboundCfg.allowedHosts,
+          allowInsecureLocalhost: outboundCfg.allowInsecureLocalhost,
+        });
+      } catch (error) {
+        throw new ConnectionLifecycleError(
+          400,
+          error instanceof Error ? error.message : 'Invalid outbound baseUrl configuration.'
+        );
+      }
+    }
+    nextConfig = input.config;
+  }
+
+  const nextName =
+    input.connectionName !== undefined
+      ? input.connectionName.trim()
+      : conn.connectionName;
+  if (nextName.length < 2 || nextName.length > 120) {
+    throw new ConnectionLifecycleError(
+      400,
+      'Connection name must be between 2 and 120 characters.'
+    );
+  }
+
+  const nextScopes =
+    input.allowedScopes !== undefined
+      ? Array.from(new Set(input.allowedScopes.map((s) => s.trim()).filter(Boolean)))
+      : conn.allowedScopes ?? [];
+
+  const nextEnvironment = input.environment ?? conn.environment;
+  const now = new Date();
+
+  try {
+    const [updated] = await db.transaction(async (tx) => {
+      const [row] = await tx
+        .update(integrationConnections)
+        .set({
+          connectionName: nextName,
+          allowedScopes: nextScopes,
+          config: nextConfig,
+          environment: nextEnvironment,
+          contractVersion: nextContractVersion,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(integrationConnections.id, conn.id),
+            eq(integrationConnections.tenantId, input.tenantId)
+          )
+        )
+        .returning();
+
+      await tx.insert(activityLogs).values({
+        tenantId: input.tenantId,
+        actorUid: input.actorUid,
+        actorLabel: input.actorLabel,
+        module: 'integration',
+        action: 'integration.connection_configured',
+        entityType: 'integration_connection',
+        entityId: String(conn.id),
+        summary: `Updated configuration for ${conn.providerId} connection "${nextName}".`,
+        metadata: {
+          providerId: conn.providerId,
+          environment: nextEnvironment,
+          contractVersion: nextContractVersion,
+          scopeCount: nextScopes.length,
+        },
+      });
+
+      return [row!];
+    });
+
+    return toSafeConnectionView(updated);
+  } catch (error) {
+    if (
+      error &&
+      typeof error === 'object' &&
+      (error as { code?: string }).code === '23505'
+    ) {
+      throw new ConnectionLifecycleError(
+        409,
+        `A connection named "${nextName}" already exists for provider "${conn.providerId}" in this tenant.`
+      );
+    }
+    throw error;
+  }
+}
+
+export interface ConnectionValidationCheck {
+  key: string;
+  label: string;
+  passed: boolean;
+  message: string;
+}
+
+export interface ConnectionValidationReport {
+  connectionId: number;
+  providerId: string;
+  valid: boolean;
+  contractAvailable: boolean;
+  authStatus: ConnectionAuthStatus;
+  checks: ConnectionValidationCheck[];
+}
+
+export async function validateConnectionConfiguration(options: {
+  tenantId: number;
+  connectionId: number;
+  secretStore?: SecretStore;
+}): Promise<ConnectionValidationReport> {
+  const secretStore = options.secretStore ?? defaultSecretStore;
+  const rows = await db
+    .select()
+    .from(integrationConnections)
+    .where(
+      and(
+        eq(integrationConnections.id, options.connectionId),
+        eq(integrationConnections.tenantId, options.tenantId)
+      )
+    )
+    .limit(1);
+
+  const conn = rows[0];
+  if (!conn) {
+    throw new ConnectionLifecycleError(404, 'Integration connection not found.');
+  }
+
+  const checks: ConnectionValidationCheck[] = [];
+  const provider = getProviderRegistryEntry(conn.providerId);
+  const providerApproved = Boolean(provider && provider.status !== 'planned_unapproved');
+  checks.push({
+    key: 'provider_approval',
+    label: 'Provider Registry & Approval',
+    passed: providerApproved,
+    message: !provider
+      ? `Provider "${conn.providerId}" is not registered.`
+      : provider.status === 'planned_unapproved'
+        ? `Provider "${provider.providerId}" is planned_unapproved and blocked until contract & compliance sign-off.`
+        : `Provider "${provider.providerId}" is registered (${provider.status}).`,
+  });
+
+  const compat = evaluateContractCompatibility(conn.contractVersion);
+  checks.push({
+    key: 'contract_version',
+    label: 'Contract Version Compatibility',
+    passed: compat.compatible,
+    message: compat.compatible
+      ? `Contract v${compat.requestedVersion} is supported.`
+      : compat.reason ?? 'Unsupported contract version.',
+  });
+
+  const authModeOk = Boolean(provider && conn.authMode === provider.authMethod);
+  checks.push({
+    key: 'auth_mode',
+    label: 'Authentication Mode',
+    passed: authModeOk,
+    message: authModeOk
+      ? `Auth mode "${conn.authMode}" matches provider specification.`
+      : `Auth mode "${conn.authMode}" does not match required "${provider?.authMethod ?? 'unknown'}".`,
+  });
+
+  const scopeSet = new Set(conn.allowedScopes ?? []);
+  const missingScopes = (provider?.requiredScopes ?? []).filter(
+    (s) => !scopeSet.has(s)
+  );
+  checks.push({
+    key: 'scopes',
+    label: 'Required Scopes',
+    passed: missingScopes.length === 0,
+    message:
+      missingScopes.length === 0
+        ? `All required scopes granted (${(provider?.requiredScopes ?? []).join(', ') || 'none'}).`
+        : `Missing required scopes: ${missingScopes.join(', ')}.`,
+  });
+
+  if (provider?.webhookSupport) {
+    const hasVerifier = Boolean(
+      getWebhookVerifier(provider.providerId, { secretStore })
+    );
+    checks.push({
+      key: 'webhook_verifier',
+      label: 'Webhook Verification Protocol',
+      passed: hasVerifier,
+      message: hasVerifier
+        ? `Verified HMAC-SHA256 webhook protocol registered for "${provider.providerId}".`
+        : `No verified webhook protocol registered for "${provider.providerId}".`,
+    });
+  }
+
+  const outboundCfg = extractOutboundConfig(conn.config ?? {});
+  if (outboundCfg.baseUrl) {
+    let urlValid = true;
+    let urlMessage = `Outbound endpoint "${outboundCfg.baseUrl}" passed allowlist & HTTPS checks.`;
+    try {
+      validateOutboundDestination(outboundCfg.baseUrl, {
+        allowedHosts: outboundCfg.allowedHosts,
+        allowInsecureLocalhost: outboundCfg.allowInsecureLocalhost,
+      });
+    } catch (error) {
+      urlValid = false;
+      urlMessage =
+        error instanceof Error ? error.message : 'Outbound destination validation failed.';
+    }
+    checks.push({
+      key: 'outbound_destination',
+      label: 'Outbound Destination Allowlist',
+      passed: urlValid,
+      message: urlMessage,
+    });
+  }
+
+  const secretCheck = await validateSecretReference(conn.secretRef, secretStore);
+  checks.push({
+    key: 'secret_reference',
+    label: 'Credential Secret Reference',
+    passed: secretCheck.valid,
+    message: secretCheck.valid
+      ? `SecretReference (${conn.secretRef.provider}) resolved cleanly.`
+      : secretCheck.message ?? 'Secret reference could not be resolved.',
+  });
+
+  const authStatus: ConnectionAuthStatus =
+    conn.status === 'revoked'
+      ? 'revoked'
+      : secretCheck.valid
+        ? 'verified'
+        : 'missing_secret';
+
+  return {
+    connectionId: conn.id,
+    providerId: conn.providerId,
+    valid: checks.every((c) => c.passed),
+    contractAvailable: providerApproved && compat.compatible,
+    authStatus,
+    checks,
+  };
+}
+
+export interface ConnectionHealthTestResult {
+  connection: SafeIntegrationConnectionView;
+  healthy: boolean;
+  contractAvailable: boolean;
+  authStatus: ConnectionAuthStatus;
+  httpStatus: number | null;
+  latencyMs: number;
+  errorCode: string | null;
+  message: string;
+  correlationId: string;
+}
+
+export async function testConnectionHealth(options: {
+  tenantId: number;
+  connectionId: number;
+  actorUid: string;
+  actorLabel: string;
+  secretStore?: SecretStore;
+  fetchImpl?: SafeHttpClientOptions['fetchImpl'];
+  nodeEnv?: string;
+}): Promise<ConnectionHealthTestResult> {
+  const secretStore = options.secretStore ?? defaultSecretStore;
+  const correlationId = randomUUID();
+
+  const rows = await db
+    .select()
+    .from(integrationConnections)
+    .where(
+      and(
+        eq(integrationConnections.id, options.connectionId),
+        eq(integrationConnections.tenantId, options.tenantId)
+      )
+    )
+    .limit(1);
+
+  const conn = rows[0];
+  if (!conn) {
+    throw new ConnectionLifecycleError(404, 'Integration connection not found.');
+  }
+
+  if (conn.status === 'revoked') {
+    throw new ConnectionLifecycleError(
+      409,
+      'Revoked connections cannot be tested. Create a new pending connection.'
+    );
+  }
+
+  const provider = getProviderRegistryEntry(conn.providerId);
+  const compat = evaluateContractCompatibility(conn.contractVersion);
+
+  const recordAudit = async (summary: string, metadata: Record<string, unknown>) => {
+    await db.insert(activityLogs).values({
+      tenantId: options.tenantId,
+      actorUid: options.actorUid,
+      actorLabel: options.actorLabel,
+      module: 'integration',
+      action: 'integration.connection_tested',
+      entityType: 'integration_connection',
+      entityId: String(conn.id),
+      summary,
+      metadata: {
+        providerId: conn.providerId,
+        correlationId,
+        ...metadata,
+      },
+    });
+  };
+
+  if (!provider || provider.status === 'planned_unapproved' || !compat.compatible) {
+    const errorCode = !compat.compatible
+      ? 'CONTRACT_VERSION_UNSUPPORTED'
+      : 'CONTRACT_UNAVAILABLE';
+    const message = !compat.compatible
+      ? compat.reason ?? 'Unsupported contract version.'
+      : `Provider "${conn.providerId}" contract is unavailable or unapproved.`;
+
+    await recordDeliveryAttempt({
+      tenantId: options.tenantId,
+      connectionId: conn.id,
+      providerId: conn.providerId,
+      contractVersion: conn.contractVersion,
+      capability: 'connection_health',
+      direction: 'health_check',
+      correlationId,
+      status: 'blocked',
+      errorCode,
+      error: message,
+      authStatusUpdate: 'unverified',
+    });
+
+    await recordAudit(
+      `Health test blocked for ${conn.providerId} connection "${conn.connectionName}": ${errorCode}.`,
+      { healthy: false, errorCode }
+    );
+
+    const refreshed = await getConnectionByIdForTenant(options.tenantId, conn.id);
+    return {
+      connection: refreshed!,
+      healthy: false,
+      contractAvailable: false,
+      authStatus: 'unverified',
+      httpStatus: null,
+      latencyMs: 0,
+      errorCode,
+      message,
+      correlationId,
+    };
+  }
+
+  const secretCheck = await validateSecretReference(conn.secretRef, secretStore);
+  if (!secretCheck.valid) {
+    const errorCode = secretCheck.code ?? 'SECRET_NOT_FOUND';
+    const message =
+      secretCheck.message ?? 'Connection secret reference could not be resolved.';
+
+    await recordDeliveryAttempt({
+      tenantId: options.tenantId,
+      connectionId: conn.id,
+      providerId: conn.providerId,
+      contractVersion: conn.contractVersion,
+      capability: 'connection_health',
+      direction: 'health_check',
+      correlationId,
+      status: 'failed',
+      errorCode,
+      error: message,
+      authStatusUpdate: 'missing_secret',
+    });
+
+    await recordAudit(
+      `Health test failed credential check for ${conn.providerId} connection "${conn.connectionName}".`,
+      { healthy: false, errorCode }
+    );
+
+    const refreshed = await getConnectionByIdForTenant(options.tenantId, conn.id);
+    return {
+      connection: refreshed!,
+      healthy: false,
+      contractAvailable: true,
+      authStatus: 'missing_secret',
+      httpStatus: null,
+      latencyMs: 0,
+      errorCode,
+      message,
+      correlationId,
+    };
+  }
+
+  const outboundCfg = extractOutboundConfig(conn.config ?? {});
+  let healthy = false;
+  let contractAvailable = true;
+  let httpStatus: number | null = null;
+  let latencyMs = 0;
+  let errorCode: string | null = null;
+  let message = '';
+
+  if (conn.providerId === 'client_crm') {
+    const adapter = new HttpClientCrmAdapter({
+      endpointConfig: {
+        contractConfirmed: false,
+        baseUrl: outboundCfg.baseUrl,
+        allowedHosts: outboundCfg.allowedHosts,
+        allowInsecureLocalhost: outboundCfg.allowInsecureLocalhost,
+      },
+      secretStore,
+      fetchImpl: options.fetchImpl,
+      nodeEnv: options.nodeEnv,
+    });
+    const probe = await adapter.checkHealth({
+      tenantId: options.tenantId,
+      connectionId: conn.id,
+      correlationId,
+    });
+    healthy = probe.healthy;
+    contractAvailable = probe.contractAvailable;
+    httpStatus = probe.httpStatus;
+    latencyMs = probe.latencyMs;
+    errorCode = probe.errorCode ?? null;
+    message = probe.message;
+  } else if (conn.providerId === 'central_crm') {
+    const adapter = new HttpCentralCrmAdapter({
+      endpointConfig: {
+        contractConfirmed: false,
+        baseUrl: outboundCfg.baseUrl,
+        allowedHosts: outboundCfg.allowedHosts,
+        allowInsecureLocalhost: outboundCfg.allowInsecureLocalhost,
+      },
+      secretStore,
+      fetchImpl: options.fetchImpl,
+      nodeEnv: options.nodeEnv,
+    });
+    const probe = await adapter.checkHealth({
+      tenantId: options.tenantId,
+      connectionId: conn.id,
+      correlationId,
+    });
+    healthy = probe.healthy;
+    contractAvailable = probe.contractAvailable;
+    httpStatus = probe.httpStatus;
+    latencyMs = probe.latencyMs;
+    errorCode = probe.errorCode ?? null;
+    message = probe.message;
+  } else if (conn.providerId === 'dialpulse_web') {
+    const adapter = new DialPulseWebAdapter({ secretStore });
+    const probe = await adapter.checkHealth({
+      secretRef: conn.secretRef,
+      config: conn.config ?? {},
+    });
+    healthy = probe.healthy;
+    contractAvailable = probe.contractAvailable;
+    httpStatus = probe.httpStatus;
+    latencyMs = probe.latencyMs;
+    errorCode = probe.errorCode ?? null;
+    message = probe.message;
+  } else {
+    healthy = false;
+    contractAvailable = false;
+    errorCode = 'CONTRACT_UNAVAILABLE';
+    message = `No health probe adapter is available for provider "${conn.providerId}".`;
+  }
+
+  const nextAuthStatus: ConnectionAuthStatus = healthy
+    ? 'verified'
+    : !contractAvailable
+      ? 'unverified'
+      : 'failed';
+
+  await recordDeliveryAttempt({
+    tenantId: options.tenantId,
+    connectionId: conn.id,
+    providerId: conn.providerId,
+    contractVersion: conn.contractVersion,
+    capability: 'connection_health',
+    direction: 'health_check',
+    correlationId,
+    status: healthy ? 'succeeded' : !contractAvailable ? 'blocked' : 'failed',
+    httpStatus,
+    latencyMs,
+    errorCode,
+    error: healthy ? null : message,
+    authStatusUpdate: nextAuthStatus,
+  });
+
+  await recordAudit(
+    healthy
+      ? `Health probe succeeded for ${conn.providerId} connection "${conn.connectionName}".`
+      : `Health probe failed for ${conn.providerId} connection "${conn.connectionName}": ${errorCode ?? 'FAILED'}.`,
+    { healthy, contractAvailable, httpStatus, latencyMs, errorCode }
+  );
+
+  const refreshed = await getConnectionByIdForTenant(options.tenantId, conn.id);
+  return {
+    connection: refreshed!,
+    healthy,
+    contractAvailable,
+    authStatus: nextAuthStatus,
+    httpStatus,
+    latencyMs,
+    errorCode,
+    message,
+    correlationId,
+  };
+}
+
+export interface RotateCredentialsInput {
+  tenantId: number;
+  connectionId: number;
+  newSecretRef: SecretReference;
+  graceWindowMinutes?: number;
+  reason?: string;
+  actorUid: string;
+  actorLabel: string;
+  secretStore?: SecretStore;
+}
+
+export async function rotateConnectionCredentials(
+  input: RotateCredentialsInput
+): Promise<SafeIntegrationConnectionView> {
+  const secretStore = input.secretStore ?? defaultSecretStore;
+  const rows = await db
+    .select()
+    .from(integrationConnections)
+    .where(
+      and(
+        eq(integrationConnections.id, input.connectionId),
+        eq(integrationConnections.tenantId, input.tenantId)
+      )
+    )
+    .limit(1);
+
+  const conn = rows[0];
+  if (!conn) {
+    throw new ConnectionLifecycleError(404, 'Integration connection not found.');
+  }
+
+  if (conn.status === 'revoked') {
+    throw new ConnectionLifecycleError(
+      409,
+      'Revoked connections cannot rotate credentials. Create a new pending connection.'
+    );
+  }
+
+  const parsedNewRef = SecretReferenceSchema.safeParse(input.newSecretRef);
+  if (!parsedNewRef.success) {
+    throw new ConnectionLifecycleError(
+      400,
+      parsedNewRef.error.issues[0]?.message ?? 'Invalid newSecretRef format.'
+    );
+  }
+
+  // Fail closed: validate new secret resolves before mutating persisted credential reference
+  const validation = await validateSecretReference(parsedNewRef.data, secretStore);
+  if (!validation.valid) {
+    throw new ConnectionLifecycleError(
+      422,
+      `Cannot rotate credentials: ${validation.message ?? 'New secret reference could not be resolved.'}`
+    );
+  }
+
+  const graceMinutes = Math.max(
+    0,
+    Math.min(1440, Math.trunc(input.graceWindowMinutes ?? 60))
+  );
+  const now = new Date();
+  const previousSecretRef = graceMinutes > 0 ? conn.secretRef : null;
+  const previousSecretExpiresAt =
+    graceMinutes > 0 ? new Date(now.getTime() + graceMinutes * 60_000) : null;
+  const nextCredentialVersion = Number(conn.credentialVersion ?? 1) + 1;
+
+  const [updated] = await db.transaction(async (tx) => {
+    const [row] = await tx
+      .update(integrationConnections)
+      .set({
+        secretRef: parsedNewRef.data,
+        credentialVersion: nextCredentialVersion,
+        previousSecretRef,
+        previousSecretExpiresAt,
+        rotatedAt: now,
+        rotatedByUid: input.actorUid,
+        authStatus: 'verified',
+        lastErrorSummary: null,
+        lastFailureCode: null,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(integrationConnections.id, conn.id),
+          eq(integrationConnections.tenantId, input.tenantId)
+        )
+      )
+      .returning();
+
+    await tx.insert(activityLogs).values({
+      tenantId: input.tenantId,
+      actorUid: input.actorUid,
+      actorLabel: input.actorLabel,
+      module: 'integration',
+      action: 'integration.credentials_rotated',
+      entityType: 'integration_connection',
+      entityId: String(conn.id),
+      summary: `Rotated credentials for ${conn.providerId} connection "${conn.connectionName}" to v${nextCredentialVersion} (${graceMinutes}m overlap window).`,
+      metadata: {
+        providerId: conn.providerId,
+        credentialVersion: nextCredentialVersion,
+        graceWindowMinutes: graceMinutes,
+        newSecretProvider: parsedNewRef.data.provider,
+        newSecretVersion: parsedNewRef.data.version,
+        reason: input.reason ?? null,
+      },
+    });
+
+    return [row!];
+  });
+
+  return toSafeConnectionView(updated);
+}
+
 export async function listConnectionsByTenant(
   tenantId: number,
   options: { providerId?: string; status?: string; limit?: number } = {}
@@ -208,14 +992,25 @@ export async function listConnectionsByTenant(
     conditions.push(eq(integrationConnections.status, options.status));
   }
 
-  const rows = await db
-    .select()
-    .from(integrationConnections)
-    .where(and(...conditions))
-    .orderBy(desc(integrationConnections.updatedAt))
-    .limit(limit);
+  const [rows, queueStats] = await Promise.all([
+    db
+      .select()
+      .from(integrationConnections)
+      .where(and(...conditions))
+      .orderBy(desc(integrationConnections.updatedAt))
+      .limit(limit),
+    getProviderQueueStatsByTenant(tenantId),
+  ]);
 
-  return rows.map(toSafeConnectionView);
+  return rows.map((row) =>
+    toSafeConnectionView(
+      row,
+      queueStats.get(row.providerId) ?? {
+        pendingEventsCount: 0,
+        dlqEventsCount: 0,
+      }
+    )
+  );
 }
 
 export async function getConnectionByIdForTenant(
@@ -282,6 +1077,14 @@ export async function activateConnection(options: {
     );
   }
 
+  const compat = evaluateContractCompatibility(conn.contractVersion);
+  if (!compat.compatible) {
+    throw new ConnectionLifecycleError(
+      422,
+      compat.reason ?? `Unsupported contract version "${conn.contractVersion}".`
+    );
+  }
+
   if (conn.authMode !== provider.authMethod) {
     throw new ConnectionLifecycleError(
       400,
@@ -316,12 +1119,17 @@ export async function activateConnection(options: {
   } catch (error) {
     const reason =
       error instanceof Error ? error.message : 'Unable to resolve connection secret.';
+    const errorCode =
+      error instanceof SecretResolutionError ? error.code : 'SECRET_NOT_FOUND';
     await db
       .update(integrationConnections)
       .set({
         status: 'error',
+        authStatus: 'missing_secret',
         lastErrorAt: new Date(),
         lastErrorSummary: reason.slice(0, 300),
+        lastFailureCode: errorCode,
+        failureCount: sql`${integrationConnections.failureCount} + 1`,
         updatedAt: new Date(),
       })
       .where(
@@ -342,9 +1150,11 @@ export async function activateConnection(options: {
       .update(integrationConnections)
       .set({
         status: 'active',
+        authStatus: 'verified',
         approvedByUid: options.actorUid,
         approvedAt: now,
         lastErrorSummary: null,
+        lastFailureCode: null,
         updatedAt: now,
       })
       .where(
@@ -368,6 +1178,7 @@ export async function activateConnection(options: {
         providerId: conn.providerId,
         environment: conn.environment,
         maxDataClassification: provider.maxDataClassification,
+        contractVersion: conn.contractVersion,
       },
     });
 
@@ -414,6 +1225,13 @@ export async function transitionConnectionStatus(options: {
       .update(integrationConnections)
       .set({
         status: options.targetStatus,
+        ...(options.targetStatus === 'revoked'
+          ? {
+              authStatus: 'revoked',
+              previousSecretRef: null,
+              previousSecretExpiresAt: null,
+            }
+          : {}),
         updatedAt: now,
       })
       .where(
@@ -552,40 +1370,60 @@ export async function getConnectionDetailsForTenant(
   if (!connection) return null;
 
   const provider = getProviderRegistryEntry(connection.providerId) ?? null;
+  const contractDef = getProviderContractDefinition(connection.providerId) ?? null;
 
-  const [webhooksRes, relatedMappings, auditHistory] = await Promise.all([
-    queryWebhookLogsByTenant(tenantId, { connectionId, limit: 15, offset: 0 }),
-    db
-      .select()
-      .from(externalIdMappings)
-      .where(
-        and(
-          eq(externalIdMappings.tenantId, tenantId),
-          eq(externalIdMappings.connectionId, connectionId)
+  const [webhooksRes, relatedMappings, auditHistory, deliveriesRes, queueStats] =
+    await Promise.all([
+      queryWebhookLogsByTenant(tenantId, { connectionId, limit: 15, offset: 0 }),
+      db
+        .select()
+        .from(externalIdMappings)
+        .where(
+          and(
+            eq(externalIdMappings.tenantId, tenantId),
+            eq(externalIdMappings.connectionId, connectionId)
+          )
         )
-      )
-      .orderBy(desc(externalIdMappings.updatedAt))
-      .limit(20),
-    db
-      .select()
-      .from(activityLogs)
-      .where(
-        and(
-          eq(activityLogs.tenantId, tenantId),
-          eq(activityLogs.module, 'integration'),
-          eq(activityLogs.entityType, 'integration_connection'),
-          eq(activityLogs.entityId, String(connectionId))
+        .orderBy(desc(externalIdMappings.updatedAt))
+        .limit(20),
+      db
+        .select()
+        .from(activityLogs)
+        .where(
+          and(
+            eq(activityLogs.tenantId, tenantId),
+            eq(activityLogs.module, 'integration'),
+            eq(activityLogs.entityType, 'integration_connection'),
+            eq(activityLogs.entityId, String(connectionId))
+          )
         )
-      )
-      .orderBy(desc(activityLogs.createdAt))
-      .limit(25),
-  ]);
+        .orderBy(desc(activityLogs.createdAt))
+        .limit(25),
+      queryDeliveryAttemptsByTenant(tenantId, {
+        connectionId,
+        limit: 20,
+        offset: 0,
+      }),
+      getProviderQueueStatsByTenant(tenantId),
+    ]);
+
+  const stats = queueStats.get(connection.providerId) ?? {
+    pendingEventsCount: 0,
+    dlqEventsCount: 0,
+  };
 
   return {
-    connection,
+    connection: {
+      ...connection,
+      pendingEventsCount: stats.pendingEventsCount,
+      dlqEventsCount: stats.dlqEventsCount,
+    },
     provider,
+    contractCapabilities: contractDef?.capabilities ?? [],
     recentWebhooks: webhooksRes.logs,
     webhookTotal: webhooksRes.total,
+    deliveryAttempts: deliveriesRes.attempts,
+    deliveryTotal: deliveriesRes.total,
     relatedMappings,
     auditHistory,
   };
@@ -747,9 +1585,11 @@ export async function getIntegrationOverview(
   const webhookAgg = webhookAggRows[0];
   const clientCrm = new HttpClientCrmAdapter();
   const centralCrm = new HttpCentralCrmAdapter();
+  const dialpulseWeb = new DialPulseWebAdapter();
 
   return {
     providersTotal: PROVIDER_REGISTRY.length,
+    contractVersion: CURRENT_CONTRACT_VERSION,
     connections: connCounts,
     webhooks: {
       total: Number(webhookAgg?.total ?? 0),
@@ -785,6 +1625,7 @@ export async function getIntegrationOverview(
     ecosystemAdapters: {
       clientCrm: clientCrm.getStatusSummary(),
       centralCrm: centralCrm.getStatusSummary(),
+      dialpulseWeb: dialpulseWeb.getStatusSummary(),
     },
   };
 }

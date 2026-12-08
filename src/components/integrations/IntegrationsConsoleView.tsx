@@ -3,7 +3,10 @@ import { RefreshCw } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { usePreferences } from '../../context/PreferencesContext.tsx';
 import { useToast } from '../../context/ToastContext.tsx';
-import { describeDateRangeWindow } from '../../shared/integrations-console.ts';
+import {
+  canManageConnections,
+  describeDateRangeWindow,
+} from '../../shared/integrations-console.ts';
 import type { IntegrationsSubTab } from '../../shared/routes.ts';
 import type {
   ConnectionDetailsPayload,
@@ -45,6 +48,7 @@ import {
 } from './WebhookActivityPanel.tsx';
 import {
   activateConnectionApi,
+  configureConnectionApi,
   createPendingConnectionApi,
   disableConnectionApi,
   fetchConnectionDetails,
@@ -58,6 +62,8 @@ import {
   fetchWorkerHealthPublic,
   replayDeadLetterEventApi,
   revokeConnectionApi,
+  rotateCredentialsApi,
+  testConnectionApi,
 } from './integrations-api.ts';
 
 interface IntegrationsConsoleViewProps {
@@ -97,6 +103,7 @@ export function IntegrationsConsoleView({
   const [ecosystemAdapters, setEcosystemAdapters] = useState<{
     clientCrm: EcosystemAdapterStatusSummary;
     centralCrm: EcosystemAdapterStatusSummary;
+    dialpulseWeb?: EcosystemAdapterStatusSummary;
   } | null>(null);
   const [secretManager, setSecretManager] =
     useState<SecretStorageReadinessSummary | null>(null);
@@ -464,6 +471,67 @@ export function IntegrationsConsoleView({
     await Promise.all([loadConnections(), loadOverview()]);
   };
 
+  const handleConfigure = async (
+    connectionId: number,
+    payload: {
+      connectionName?: string;
+      allowedScopes?: string[];
+      config?: Record<string, unknown>;
+      environment?: 'development' | 'staging' | 'production';
+      contractVersion?: string;
+    }
+  ) => {
+    const res = await configureConnectionApi(apiFetch, connectionId, payload);
+    pushToast(`Updated configuration for "${res.connection.connectionName}".`);
+    await Promise.all([loadConnections(), loadOverview()]);
+    if (drawerOpen && drawerDetails?.connection.id === connectionId) {
+      await handleOpenInspectDrawer(connectionId);
+    }
+  };
+
+  const handleTest = async (conn: IntegrationConnectionRecord) => {
+    try {
+      const { result } = await testConnectionApi(apiFetch, conn.id);
+      pushToast(
+        result.healthy
+          ? `Health probe succeeded for "${conn.connectionName}": ${result.message}`
+          : `Health probe failed for "${conn.connectionName}": ${result.message}`,
+        result.healthy ? 'success' : 'error'
+      );
+      await Promise.all([loadConnections(), loadOverview()]);
+      if (drawerOpen && drawerDetails?.connection.id === conn.id) {
+        await handleOpenInspectDrawer(conn.id);
+      }
+    } catch (err) {
+      pushToast(
+        err instanceof Error ? err.message : 'Health probe failed.',
+        'error'
+      );
+    }
+  };
+
+  const handleRotateCredentials = async (
+    connectionId: number,
+    payload: {
+      newSecretRef: {
+        provider: 'gcp_secret_manager' | 'env_dev_only';
+        secretName: string;
+        version: string;
+      };
+      graceWindowMinutes: number;
+      reason?: string;
+    }
+  ) => {
+    const res = await rotateCredentialsApi(apiFetch, connectionId, payload);
+    pushToast(
+      `Rotated secret reference for "${res.connection.connectionName}" to v${res.connection.credentialVersion ?? 2}.`
+    );
+    await Promise.all([loadConnections(), loadOverview()]);
+    if (drawerOpen && drawerDetails?.connection.id === connectionId) {
+      await handleOpenInspectDrawer(connectionId);
+    }
+  };
+
   const handleActivate = async (conn: IntegrationConnectionRecord) => {
     try {
       const res = await activateConnectionApi(apiFetch, conn.id);
@@ -595,6 +663,9 @@ export function IntegrationsConsoleView({
             setCreateModalProvider(null);
           }}
           onCreatePending={handleCreatePending}
+          onConfigure={handleConfigure}
+          onTest={handleTest}
+          onRotateCredentials={handleRotateCredentials}
           onActivate={handleActivate}
           onDisable={handleDisable}
           onRevoke={handleRevoke}
@@ -717,6 +788,12 @@ export function IntegrationsConsoleView({
         details={drawerDetails}
         loading={drawerLoading}
         error={drawerError}
+        canManage={canManageConnections(session.permissions)}
+        onTestConnection={handleTest}
+        onOpenDlq={() => {
+          setDrawerOpen(false);
+          onTabChange('dlq');
+        }}
         onClose={() => setDrawerOpen(false)}
         formatTimestamp={formatTimestamp}
       />

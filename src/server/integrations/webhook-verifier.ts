@@ -143,9 +143,25 @@ export class DialPulseHmacSha256Verifier implements WebhookVerifier {
       };
     }
 
-    let secret: string;
+    const rawBodyBuf = Buffer.isBuffer(input.rawBody)
+      ? input.rawBody
+      : Buffer.from(input.rawBody, 'utf8');
+    const providedBuf = Buffer.from(sigMatch[1]!.toLowerCase(), 'hex');
+
+    const verifyWithSecret = (candidateSecret: string): boolean => {
+      const expectedHex = createHmac('sha256', candidateSecret)
+        .update(Buffer.concat([Buffer.from(`${timestampSeconds}.`, 'utf8'), rawBodyBuf]))
+        .digest('hex');
+      const expectedBuf = Buffer.from(expectedHex, 'hex');
+      return (
+        providedBuf.length === expectedBuf.length &&
+        timingSafeEqual(providedBuf, expectedBuf)
+      );
+    };
+
+    let primarySecret: string;
     try {
-      secret = await this.secretStore.resolveSecret(input.secretRef);
+      primarySecret = await this.secretStore.resolveSecret(input.secretRef);
     } catch (error) {
       return {
         verified: false,
@@ -157,32 +173,47 @@ export class DialPulseHmacSha256Verifier implements WebhookVerifier {
       };
     }
 
-    const rawBodyBuf = Buffer.isBuffer(input.rawBody)
-      ? input.rawBody
-      : Buffer.from(input.rawBody, 'utf8');
-
-    const expectedHex = createHmac('sha256', secret)
-      .update(Buffer.concat([Buffer.from(`${timestampSeconds}.`, 'utf8'), rawBodyBuf]))
-      .digest('hex');
-
-    const providedBuf = Buffer.from(sigMatch[1]!.toLowerCase(), 'hex');
-    const expectedBuf = Buffer.from(expectedHex, 'hex');
-
-    if (
-      providedBuf.length !== expectedBuf.length ||
-      !timingSafeEqual(providedBuf, expectedBuf)
-    ) {
+    if (verifyWithSecret(primarySecret)) {
       return {
-        verified: false,
-        outcome: 'invalid_signature',
-        failureReason: 'Webhook HMAC signature mismatch.',
+        verified: true,
+        outcome: 'verified',
+        providerEventId: providerEventIdHeader || undefined,
+        verifiedWithPreviousSecret: false,
+        matchedSecretVersion: input.secretRef.version || 'latest',
       };
     }
 
+    // Dual-secret overlap verification during bounded credential rotation grace window
+    if (input.previousSecretRef && input.previousSecretExpiresAt) {
+      const expiresAtMs =
+        input.previousSecretExpiresAt instanceof Date
+          ? input.previousSecretExpiresAt.getTime()
+          : new Date(input.previousSecretExpiresAt).getTime();
+      const nowMs = nowSeconds * 1000;
+      if (Number.isFinite(expiresAtMs) && expiresAtMs > nowMs) {
+        try {
+          const previousSecret = await this.secretStore.resolveSecret(
+            input.previousSecretRef
+          );
+          if (verifyWithSecret(previousSecret)) {
+            return {
+              verified: true,
+              outcome: 'verified',
+              providerEventId: providerEventIdHeader || undefined,
+              verifiedWithPreviousSecret: true,
+              matchedSecretVersion: input.previousSecretRef.version || 'previous',
+            };
+          }
+        } catch {
+          // If previous secret is no longer retrievable, fail closed as invalid_signature
+        }
+      }
+    }
+
     return {
-      verified: true,
-      outcome: 'verified',
-      providerEventId: providerEventIdHeader || undefined,
+      verified: false,
+      outcome: 'invalid_signature',
+      failureReason: 'Webhook HMAC signature mismatch.',
     };
   }
 }

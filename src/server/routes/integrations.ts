@@ -1,16 +1,14 @@
 import { Router, type RequestHandler } from 'express';
 import { z } from 'zod';
-import {
-  HttpCentralCrmAdapter,
-} from '../adapters/central-crm-http.ts';
-import {
-  HttpClientCrmAdapter,
-} from '../adapters/client-crm-http.ts';
+import { HttpCentralCrmAdapter } from '../adapters/central-crm-http.ts';
+import { HttpClientCrmAdapter } from '../adapters/client-crm-http.ts';
+import { DialPulseWebAdapter } from '../adapters/dialpulse-web-adapter.ts';
 import type { WorkerHealthSnapshot } from '../events/event-worker.ts';
 import type { SecretStore } from '../integrations/contracts.ts';
 import {
   ConnectionLifecycleError,
   activateConnection,
+  configureConnection,
   createPendingConnection,
   getConnectionByIdForTenant,
   getConnectionDetailsForTenant,
@@ -18,9 +16,19 @@ import {
   listConnectionsByTenant,
   listIntegrationAuditHistory,
   queryWebhookLogsByTenant,
+  rotateConnectionCredentials,
+  testConnectionHealth,
   transitionConnectionStatus,
+  validateConnectionConfiguration,
 } from '../integrations/connections-service.ts';
+import { getProviderContractRegistrySummary } from '../integrations/contract-registry.ts';
+import {
+  queryDeliveryAttemptsByTenant,
+  type DeliveryAttemptStatus,
+  type DeliveryDirection,
+} from '../integrations/delivery-service.ts';
 import { externalIdMappingService } from '../integrations/external-mappings.ts';
+import type { SafeHttpClientOptions } from '../integrations/http-client.ts';
 import { PROVIDER_REGISTRY } from '../integrations/provider-registry.ts';
 import {
   SecretReferenceSchema,
@@ -42,6 +50,31 @@ const CreateConnectionSchema = z.object({
   allowedScopes: z.array(z.string().trim().min(1)).default([]),
   config: z.record(z.string(), z.unknown()).default({}),
   environment: z.enum(['development', 'staging', 'production']).default('development'),
+  contractVersion: z.string().trim().min(1).max(20).optional(),
+});
+
+const ConfigureConnectionSchema = z
+  .object({
+    connectionName: z.string().trim().min(2).max(120).optional(),
+    allowedScopes: z.array(z.string().trim().min(1)).optional(),
+    config: z.record(z.string(), z.unknown()).optional(),
+    environment: z.enum(['development', 'staging', 'production']).optional(),
+    contractVersion: z.string().trim().min(1).max(20).optional(),
+  })
+  .refine(
+    (val) =>
+      val.connectionName !== undefined ||
+      val.allowedScopes !== undefined ||
+      val.config !== undefined ||
+      val.environment !== undefined ||
+      val.contractVersion !== undefined,
+    'Provide at least one configuration field to update.'
+  );
+
+const RotateCredentialsSchema = z.object({
+  newSecretRef: SecretReferenceSchema,
+  graceWindowMinutes: z.coerce.number().int().min(0).max(1440).default(60),
+  reason: z.string().trim().max(300).optional(),
 });
 
 const StatusTransitionSchema = z.object({
@@ -91,6 +124,7 @@ const requireIntegrationConsoleAccess = requireAnyPermission([
 export interface CreateIntegrationsRouterOptions {
   authMiddleware?: RequestHandler;
   secretStore?: SecretStore;
+  fetchImpl?: SafeHttpClientOptions['fetchImpl'];
   getWorkerHealth?: () => WorkerHealthSnapshot;
 }
 
@@ -100,6 +134,7 @@ export function createIntegrationsRouter(
   const router = Router();
   const authMiddleware = options.authMiddleware ?? requireAuth;
   const secretStore = options.secretStore ?? defaultSecretStore;
+  const fetchImpl = options.fetchImpl;
   const getWorkerHealth =
     options.getWorkerHealth ?? (() => DEFAULT_DISABLED_WORKER_HEALTH);
 
@@ -117,16 +152,23 @@ export function createIntegrationsRouter(
     }
   });
 
+  router.get('/contracts', (_req: AuthRequest, res) => {
+    res.json(getProviderContractRegistrySummary());
+  });
+
   router.get('/providers', (_req: AuthRequest, res) => {
     const clientCrm = new HttpClientCrmAdapter();
     const centralCrm = new HttpCentralCrmAdapter();
+    const dialpulseWeb = new DialPulseWebAdapter({ secretStore });
     res.json({
       providers: PROVIDER_REGISTRY,
       ecosystemAdapters: {
         clientCrm: clientCrm.getStatusSummary(),
         centralCrm: centralCrm.getStatusSummary(),
+        dialpulseWeb: dialpulseWeb.getStatusSummary(),
       },
       secretManager: getSecretStorageStatus(),
+      contracts: getProviderContractRegistrySummary(),
     });
   });
 
@@ -180,6 +222,7 @@ export function createIntegrationsRouter(
           allowedScopes: parsed.data.allowedScopes,
           config: parsed.data.config,
           environment: parsed.data.environment,
+          contractVersion: parsed.data.contractVersion,
           actorUid: ctx.user.uid,
           actorLabel: ctx.user.displayName,
         });
@@ -216,6 +259,46 @@ export function createIntegrationsRouter(
     }
   });
 
+  router.patch(
+    '/connections/:id',
+    requirePermission('canManageConnections'),
+    async (req: AuthRequest, res) => {
+      const connectionId = Number(req.params.id);
+      if (!Number.isInteger(connectionId) || connectionId <= 0) {
+        res.status(400).json({ error: 'Invalid connection ID.' });
+        return;
+      }
+      const parsed = ConfigureConnectionSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error:
+            parsed.error.issues[0]?.message ??
+            'Invalid connection configuration update payload.',
+        });
+        return;
+      }
+
+      try {
+        const ctx = req.authContext!;
+        const connection = await configureConnection({
+          tenantId: ctx.activeMembership.tenantId,
+          connectionId,
+          ...parsed.data,
+          actorUid: ctx.user.uid,
+          actorLabel: ctx.user.displayName,
+        });
+        res.json({ connection });
+      } catch (error) {
+        if (error instanceof ConnectionLifecycleError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        console.error('Failed to configure connection:', error);
+        res.status(500).json({ error: 'Failed to configure integration connection.' });
+      }
+    }
+  );
+
   router.get('/connections/:id/details', async (req: AuthRequest, res) => {
     const connectionId = Number(req.params.id);
     if (!Number.isInteger(connectionId) || connectionId <= 0) {
@@ -236,6 +319,166 @@ export function createIntegrationsRouter(
       res.status(500).json({ error: 'Failed to load connection details.' });
     }
   });
+
+  router.get('/connections/:id/deliveries', async (req: AuthRequest, res) => {
+    const connectionId = Number(req.params.id);
+    if (!Number.isInteger(connectionId) || connectionId <= 0) {
+      res.status(400).json({ error: 'Invalid connection ID.' });
+      return;
+    }
+
+    try {
+      const tenantId = req.authContext!.activeMembership.tenantId;
+      const connection = await getConnectionByIdForTenant(tenantId, connectionId);
+      if (!connection) {
+        res.status(404).json({ error: 'Integration connection not found.' });
+        return;
+      }
+
+      const directionRaw =
+        typeof req.query.direction === 'string' ? req.query.direction.trim() : '';
+      const direction =
+        directionRaw === 'outbound' ||
+        directionRaw === 'inbound' ||
+        directionRaw === 'health_check'
+          ? (directionRaw as DeliveryDirection)
+          : undefined;
+      const statusRaw =
+        typeof req.query.status === 'string' ? req.query.status.trim() : '';
+      const status =
+        statusRaw === 'succeeded' ||
+        statusRaw === 'failed' ||
+        statusRaw === 'retryable_failed' ||
+        statusRaw === 'blocked'
+          ? (statusRaw as DeliveryAttemptStatus)
+          : undefined;
+
+      const limit = parseBoundedInt(req.query.limit, 25, 1, 100);
+      const offset = parseBoundedInt(req.query.offset, 0, 0, 100_000);
+
+      const result = await queryDeliveryAttemptsByTenant(tenantId, {
+        connectionId,
+        direction,
+        status,
+        limit,
+        offset,
+      });
+
+      res.json({
+        attempts: result.attempts,
+        total: result.total,
+        limit,
+        offset,
+      });
+    } catch (error) {
+      console.error('Failed to load delivery attempt history:', error);
+      res.status(500).json({ error: 'Failed to load delivery attempt history.' });
+    }
+  });
+
+  router.post(
+    '/connections/:id/validate',
+    requirePermission('canManageConnections'),
+    async (req: AuthRequest, res) => {
+      const connectionId = Number(req.params.id);
+      if (!Number.isInteger(connectionId) || connectionId <= 0) {
+        res.status(400).json({ error: 'Invalid connection ID.' });
+        return;
+      }
+
+      try {
+        const tenantId = req.authContext!.activeMembership.tenantId;
+        const report = await validateConnectionConfiguration({
+          tenantId,
+          connectionId,
+          secretStore,
+        });
+        res.json({ validation: report });
+      } catch (error) {
+        if (error instanceof ConnectionLifecycleError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        console.error('Failed to validate connection:', error);
+        res.status(500).json({ error: 'Failed to validate integration connection.' });
+      }
+    }
+  );
+
+  router.post(
+    '/connections/:id/test',
+    requirePermission('canManageConnections'),
+    async (req: AuthRequest, res) => {
+      const connectionId = Number(req.params.id);
+      if (!Number.isInteger(connectionId) || connectionId <= 0) {
+        res.status(400).json({ error: 'Invalid connection ID.' });
+        return;
+      }
+
+      try {
+        const ctx = req.authContext!;
+        const result = await testConnectionHealth({
+          tenantId: ctx.activeMembership.tenantId,
+          connectionId,
+          actorUid: ctx.user.uid,
+          actorLabel: ctx.user.displayName,
+          secretStore,
+          fetchImpl,
+        });
+        res.json({ result });
+      } catch (error) {
+        if (error instanceof ConnectionLifecycleError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        console.error('Failed to test connection health:', error);
+        res.status(500).json({ error: 'Failed to test integration connection.' });
+      }
+    }
+  );
+
+  router.post(
+    '/connections/:id/rotate-credentials',
+    requirePermission('canManageConnections'),
+    async (req: AuthRequest, res) => {
+      const connectionId = Number(req.params.id);
+      if (!Number.isInteger(connectionId) || connectionId <= 0) {
+        res.status(400).json({ error: 'Invalid connection ID.' });
+        return;
+      }
+      const parsed = RotateCredentialsSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error:
+            parsed.error.issues[0]?.message ??
+            'Invalid credential rotation payload.',
+        });
+        return;
+      }
+
+      try {
+        const ctx = req.authContext!;
+        const connection = await rotateConnectionCredentials({
+          tenantId: ctx.activeMembership.tenantId,
+          connectionId,
+          newSecretRef: parsed.data.newSecretRef,
+          graceWindowMinutes: parsed.data.graceWindowMinutes,
+          reason: parsed.data.reason,
+          actorUid: ctx.user.uid,
+          actorLabel: ctx.user.displayName,
+          secretStore,
+        });
+        res.json({ connection });
+      } catch (error) {
+        if (error instanceof ConnectionLifecycleError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        console.error('Failed to rotate connection credentials:', error);
+        res.status(500).json({ error: 'Failed to rotate connection credentials.' });
+      }
+    }
+  );
 
   router.post(
     '/connections/:id/activate',
@@ -268,37 +511,45 @@ export function createIntegrationsRouter(
     }
   );
 
+  const handleDisableOrSuspend = async (req: AuthRequest, res: any) => {
+    const connectionId = Number(req.params.id);
+    const parsed = StatusTransitionSchema.safeParse(req.body ?? {});
+    if (!Number.isInteger(connectionId) || connectionId <= 0 || !parsed.success) {
+      res.status(400).json({ error: 'Invalid suspend connection request.' });
+      return;
+    }
+
+    try {
+      const ctx = req.authContext!;
+      const connection = await transitionConnectionStatus({
+        tenantId: ctx.activeMembership.tenantId,
+        connectionId,
+        targetStatus: 'disabled',
+        actorUid: ctx.user.uid,
+        actorLabel: ctx.user.displayName,
+        reason: parsed.data.reason,
+      });
+      res.json({ connection });
+    } catch (error) {
+      if (error instanceof ConnectionLifecycleError) {
+        res.status(error.statusCode).json({ error: error.message });
+        return;
+      }
+      console.error('Failed to suspend connection:', error);
+      res.status(500).json({ error: 'Failed to suspend integration connection.' });
+    }
+  };
+
   router.post(
     '/connections/:id/disable',
     requirePermission('canManageConnections'),
-    async (req: AuthRequest, res) => {
-      const connectionId = Number(req.params.id);
-      const parsed = StatusTransitionSchema.safeParse(req.body ?? {});
-      if (!Number.isInteger(connectionId) || connectionId <= 0 || !parsed.success) {
-        res.status(400).json({ error: 'Invalid disable connection request.' });
-        return;
-      }
+    handleDisableOrSuspend
+  );
 
-      try {
-        const ctx = req.authContext!;
-        const connection = await transitionConnectionStatus({
-          tenantId: ctx.activeMembership.tenantId,
-          connectionId,
-          targetStatus: 'disabled',
-          actorUid: ctx.user.uid,
-          actorLabel: ctx.user.displayName,
-          reason: parsed.data.reason,
-        });
-        res.json({ connection });
-      } catch (error) {
-        if (error instanceof ConnectionLifecycleError) {
-          res.status(error.statusCode).json({ error: error.message });
-          return;
-        }
-        console.error('Failed to disable connection:', error);
-        res.status(500).json({ error: 'Failed to disable integration connection.' });
-      }
-    }
+  router.post(
+    '/connections/:id/suspend',
+    requirePermission('canManageConnections'),
+    handleDisableOrSuspend
   );
 
   router.post(

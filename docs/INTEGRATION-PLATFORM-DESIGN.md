@@ -1,6 +1,6 @@
-# DialPulse Integration Layer — Architecture & Specification (`WSP-INT-004` to `WSP-INT-018`)
+# DialPulse Integration Layer — Architecture & Specification (`WSP-INT-004` to `WSP-INT-024`)
 
-This specification defines the internal **Integration Layer** inside the unified `DialPulse Workspace & Integration Platform` modular monolith (`AtharvaNavlekar/DialPulse-Integration-Service`).
+This specification defines the internal **Integration Layer** inside the unified `DialPulse Workspace & Integration Platform` modular monolith (`AtharvaNavlekar/DialPulse-Integration-Service`). For the full audited external API contract matrix, see `docs/INTEGRATION-CONTRACTS.md`.
 
 ---
 
@@ -104,15 +104,24 @@ Implemented in `src/db/schema.ts`, `drizzle/0002_integration_connections_externa
 
 ## `WSP-INT-017` — Deployment, Migrations & Disaster Recovery
 - Single container image (`node server.ts` serving API + compiled `/dist` SPA).
-- Checked-in Drizzle SQL migrations live under `drizzle/` (`0000` through `0006_cost_control_center.sql`) generated via `bun run db:generate`. Never run unverified destructive DDL on production Cloud SQL.
-- Production cutover requires configuring `GCP_SECRET_MANAGER_PROJECT_ALLOWLIST`, Cloud IAM `secretmanager.secretAccessor` bindings for ADC (`gcp_secret_manager` `SecretReference`, never `env_dev_only`), and confirmed Client/Central CRM API contracts.
+- Checked-in Drizzle SQL migrations live under `drizzle/` (`0000` through `0007_integration_contracts_credentials_deliveries.sql`) generated via `bun run db:generate`. Never run unverified destructive DDL on production Cloud SQL.
+- Production cutover requires configuring `GCP_SECRET_MANAGER_PROJECT_ALLOWLIST`, Cloud IAM `secretmanager.secretAccessor` bindings for ADC (`gcp_secret_manager` `SecretReference`, never `env_dev_only`), and confirmed Client/Central CRM S2S API contracts.
 
 ## `WSP-INT-018` — First Approved Real Provider Cutover Gate
 - No real external provider adapter is activated until all prerequisites are verified:
   1. Approved vendor & cost tracking enabled in Cost Control Center.
   2. Credentials stored in GCP Secret Manager (`gcp_secret_manager` `SecretReference`) and wired into `CompositeSecretStore`.
-  3. Confirmed external API contract (URLs, OpenAPI schemas, JWT audience/issuer, native idempotency semantics) for Client CRM / Central CRM / external vendors.
+  3. Confirmed external S2S API contract (URLs, OpenAPI schemas, JWT audience/issuer, native idempotency semantics) for Client CRM / Central CRM / external vendors.
   4. Signature verification (`WSP-INT-009`), `external_id_mappings` (`WSP-INT-010`), & Egress Allowlist (`WSP-INT-015`) verified.
   5. Transactional outbox + DLQ replay (`WSP-INT-007/008/010`) applied & verified in staging & production Cloud SQL.
   6. Compliance sign-off obtained if touching confidential/restricted workflows.
+
+## `WSP-INT-024` — Integration Contracts, Provider Connectivity & Secure Credential Management (Implemented)
+Implemented in `drizzle/0007_integration_contracts_credentials_deliveries.sql`, `src/server/integrations/contract-registry.ts`, `delivery-service.ts`, `connections-service.ts`, `webhook-verifier.ts`, `src/server/adapters/{client-crm-http,central-crm-http,dialpulse-web-adapter}.ts`, `src/server/routes/{integrations,webhooks}.ts`, and `src/components/integrations/*`:
+- **Audited Contract Registry (`contract-registry.ts`, `GET /api/integrations/contracts`):** Codifies v1.0 Zod schemas, error envelopes, `X-Tenant-Id` / `X-DialPulse-Contract-Version` / `X-Correlation-Id` / `Idempotency-Key` headers, 90-day deprecation policy, and real external capability audit classifications (`VERIFIED_EXISTING`, `VERIFIED_INCOMPLETE`, `NOT_IMPLEMENTED`, `BLOCKED_PENDING_OWNER_CONTRACT`) across `Client-CRM` (`f9e24ec`), `DialPulse-Central-CRM` (`2e8b8fa`), and `DialPulse-Web` (`0fbf99b`).
+- **Credential Rotation & Dual-Secret Webhook Overlap:** `POST /api/integrations/connections/:id/rotate-credentials` validates the new `SecretReference` non-empty before atomically rotating `secret_ref` -> `previous_secret_ref` with a bounded grace window (`previous_secret_expires_at`, `0..1440` min) and bumping `credential_version`. `DialPulseHmacSha256Verifier` accepts signatures from the prior secret only while inside the active grace window, rejecting expired overlap secrets immediately.
+- **Extended Connection Lifecycle & Health Probes:** Added `PATCH /connections/:id`, `POST /connections/:id/validate`, `POST /connections/:id/test`, `POST /connections/:id/suspend`, and `GET /connections/:id/deliveries`, plus `integration_delivery_attempts` persistence (`outbound`, `inbound`, `health_check`), `auth_status`, `last_checked_at`, `last_delivery_at`, `last_failure_code`, and `failure_count`.
+- **Durable Provider Delivery & Idempotent Mapping Reconciliation:** Added `provider:client_crm` durable inbox consumer (`integration_lead_sync_requested`) and pre-POST `external_id_mappings` reconciliation in `HttpClientCrmAdapter` to mitigate duplicate-create risk on retry/DLQ replay.
+- **7-State Integrations Console UI:** `deriveConnectionDisplayState` renders explicit `Not configured`, `Credentials missing`, `Contract unavailable`, `Connection failed`, `Connected`, `Suspended`, and `Revoked` operational states alongside capability matrices, credential rotation modals, health probes, and delivery history.
+
 

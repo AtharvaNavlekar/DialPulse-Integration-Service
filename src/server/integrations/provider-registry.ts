@@ -1,4 +1,9 @@
 import type { DataClassification } from './contracts.ts';
+import {
+  CURRENT_CONTRACT_VERSION,
+  getProviderContractDefinition,
+  type ProviderCapabilityContract,
+} from './contract-registry.ts';
 
 export type ProviderCategory =
   | 'ecosystem_crm'
@@ -25,9 +30,11 @@ export interface ProviderRegistryEntry {
   maxDataClassification: DataClassification;
   connectionLifecycle: Array<'configured' | 'verified' | 'active' | 'paused' | 'revoked'>;
   costModelNote: string;
+  contractVersion?: string;
+  capabilityMatrix?: ProviderCapabilityContract[];
 }
 
-export const PROVIDER_REGISTRY: ProviderRegistryEntry[] = [
+const RAW_PROVIDER_REGISTRY: ProviderRegistryEntry[] = [
   {
     providerId: 'client_crm',
     name: 'DialPulse Client CRM',
@@ -134,6 +141,17 @@ export const PROVIDER_REGISTRY: ProviderRegistryEntry[] = [
     costModelNote: 'Requires compliance approval and legal e-signature provider fees.',
   },
 ];
+
+export const PROVIDER_REGISTRY: ProviderRegistryEntry[] = RAW_PROVIDER_REGISTRY.map(
+  (entry) => {
+    const contractDef = getProviderContractDefinition(entry.providerId);
+    return {
+      ...entry,
+      contractVersion: contractDef?.contractVersion ?? CURRENT_CONTRACT_VERSION,
+      capabilityMatrix: contractDef?.capabilities ?? [],
+    };
+  }
+);
 
 export function getProviderRegistryEntry(
   providerId: string
